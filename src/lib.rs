@@ -12,7 +12,8 @@
 //! 库用户自行注册服务与工具，再经 [`AgentRegistry`] 用自研 [`LlmAdapter`] 创建 agent。
 //! 完整示例见 `examples/embed.rs`；框架各层经模块别名暴露：
 //! [`core`]（Context/Plugin/Service）、[`session`]、[`llm`]、[`tools`]、[`agent`]、
-//! [`loader`]、[`memory`]、[`shell`]、[`invariants`]、[`rpc`]、[`contract`]。
+//! [`loader`]、`memory`（需 feature `memory`）、[`shell`]、[`invariants`]、[`rpc`]、
+//! [`contract`]。
 
 #![warn(missing_docs)]
 
@@ -26,6 +27,7 @@ pub use cos_llm::{
     StreamChunk, ToolResultMessage, UserMessage,
 };
 pub use cos_loader::{LoadError, LoadedApp, Profile};
+#[cfg(feature = "memory")]
 pub use cos_memory::MemoryStore;
 pub use cos_session::{AbortCause, Session, SessionError, ToolError, TurnEndReason};
 pub use cos_tools::{Tool, ToolGuard, ToolOutcome, ToolRegistry, ToolRun};
@@ -38,6 +40,7 @@ pub use cos_core as core;
 pub use cos_invariants as invariants;
 pub use cos_llm as llm;
 pub use cos_loader as loader;
+#[cfg(feature = "memory")]
 pub use cos_memory as memory;
 pub use cos_session as session;
 pub use cos_shell as shell;
@@ -400,6 +403,7 @@ pub async fn finish_with(
         .verify(agent.session());
 
     // 会话末 digest 收尾（M3，记忆插件装配时）：统计 + 转录 → 卡三段注记（慢路径）
+    #[cfg(feature = "memory")]
     if let Ok(store) = root.get::<MemoryStore>() {
         let transcript = transcript_of(agent.session());
         if let Err(error) = store.digest(&transcript, cos_memory::now_ms()).await {
@@ -485,6 +489,7 @@ pub(crate) async fn wait_for_cancel(flag: Arc<AtomicBool>) {
 }
 
 /// 会话日志 → 完整转录（会话末 digest 输入；turn 边界打标）。
+#[cfg(feature = "memory")]
 fn transcript_of(session: &cos_session::Session) -> String {
     let mut lines: Vec<String> = Vec::new();
     for event in session.events() {

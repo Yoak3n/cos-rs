@@ -18,6 +18,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+      # 守住"零插件嵌入 = 零 SQLite"：核心在 no-default-features 下不得拉进 rusqlite
+      - run: cargo check -p cos --no-default-features
 
   fmt:
     runs-on: ubuntu-latest

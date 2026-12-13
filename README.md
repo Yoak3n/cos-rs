@@ -78,6 +78,9 @@ agent 注册表 / 会话日志）。工具与服务全部程序化注册，适�
 cos = { git = "https://github.com/Yoak3n/cos", default-features = false }
 ```
 
+`default-features = false` 的依赖图里**没有 SQLite**：记忆内核（`cos::memory`）要显式开
+`memory` feature（`plugin-memory` 已隐含它）。
+
 ```rust
 let config = cos::RunConfig { session_id: "my-app".into(), ..Default::default() };
 let app = cos::assemble(&config).await?;                     // config_path: None
@@ -100,7 +103,8 @@ let report = cos::finish_with(&app, &agent, &config).await?;
 
 - **完整可运行示例**：`cargo run --example embed`（EchoAdapter + 自定义工具，零网络依赖）；
 - 各层经模块别名暴露：`cos::core / session / llm / tools / agent / loader / memory / shell /
-  invariants / rpc / contract`（如 `cos::core::Context`、`cos::llm::LlmAdapter`）；
+  invariants / rpc / contract`（如 `cos::core::Context`、`cos::llm::LlmAdapter`；`memory`
+  需 feature `memory`）；
 - `Assembled` 暴露 `root`（Context）、`app`（插件树）、`agent`（无 LLM 时为 `None`）。
 
 ### feature 门控
@@ -117,6 +121,8 @@ cos = { git = "https://github.com/Yoak3n/cos", default-features = false }
 
 可用插件 feature：`plugin-todo` / `plugin-bash` / `plugin-memory` / `plugin-llm` /
 `plugin-opencode` / `plugin-deepseek` / `plugin-custom-provider` / `plugin-rpc`。
+另有非插件 feature：`memory`（记忆内核，rusqlite bundled；`plugin-memory` 隐含）与
+`llm-adapters`（内置适配器族，带网络栈）。
 注意：`--llm-*` 快捷方式依赖 `plugin-opencode` feature（纯库用法不受影响——适配器自行实现/注册）。
 
 ## 编写插件（第三方）

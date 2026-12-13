@@ -13,7 +13,7 @@ cos-core = { path = "crates/cos-core", version = "0.1.0" }
 cos-invariants = { path = "crates/cos-invariants", version = "0.1.0" }
 cos-llm = { path = "crates/cos-llm", version = "0.1.0" }
 cos-loader = { path = "crates/cos-loader", version = "0.1.0" }
-cos-memory = { path = "crates/cos-memory", version = "0.1.0" }
+cos-memory = { path = "crates/cos-memory", version = "0.1.0", optional = true }
 cos-rpc = { path = "crates/cos-rpc", version = "0.1.0" }
 cos-session = { path = "crates/cos-session", version = "0.1.0" }
 cos-shell = { path = "crates/cos-shell", version = "0.1.0" }
@@ -56,11 +56,15 @@ full = [
     "plugin-rpc",
     "plugin-todo",
 ]
+# 记忆内核（`cos::memory` 门面 + 宿主会话末 digest）：workspace 里唯一引入 SQLite
+# （rusqlite bundled）的点。独立成 feature，`default-features = false` 才是真的零 SQLite；
+# 插件接线在 plugin-memory，它隐含本 feature。
+memory = ["dep:cos-memory"]
 plugin-bash = ["dep:plugin-bash"]
 plugin-custom-provider = ["dep:plugin-custom-provider"]
 plugin-deepseek-provider = ["dep:plugin-deepseek-provider"]
 plugin-llm = ["dep:plugin-llm"]
-plugin-memory = ["dep:plugin-memory"]
+plugin-memory = ["dep:plugin-memory", "memory"]
 plugin-opencode-provider = ["dep:plugin-opencode-provider"]
 plugin-rpc = ["dep:plugin-rpc"]
 plugin-todo = ["dep:plugin-todo"]
