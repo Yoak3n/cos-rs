@@ -488,6 +488,48 @@ async fn streaming_tool_call_fragments_are_assembled() {
     assert_eq!(calls[0].arguments, r#"{"limit":3}"#);
 }
 
+/// 系统提示必须真的出现在 HTTP 请求体里（首条 system 消息），而不是只进
+/// `request/header` 日志——OpenAI 适配器曾经只投影 messages，system 字段整段丢失。
+#[tokio::test]
+async fn system_prompt_is_sent_in_the_request_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 16384];
+        let n = socket.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+        let system_at = request
+            .find("\"role\":\"system\"")
+            .unwrap_or_else(|| panic!("请求体没有 system 消息: {request}"));
+        let user_at = request
+            .find("\"role\":\"user\"")
+            .unwrap_or_else(|| panic!("请求体没有 user 消息: {request}"));
+        assert!(system_at < user_at, "system 必须是首条消息: {request}");
+        assert!(request.contains("\"content\":\"你是助手\""), "{request}");
+        socket
+            .write_all(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
+                 {\"id\":\"c\",\"object\":\"chat.completion\",\"model\":\"m\",\
+                 \"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\
+                 \"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}"
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let mut request = request();
+    request.system = Some("你是助手".into());
+    let adapter = single_adapter(port);
+    let mut stream = adapter.stream(&request);
+    while let Some(item) = stream.next().await {
+        item.unwrap();
+    }
+    server.await.unwrap();
+}
+
 /// assistant 历史带工具调用 → 请求体必须回传 tool_calls（OpenAI 协议，工具结果轮必需）。
 #[tokio::test]
 async fn assistant_tool_history_is_sent_back_in_body() {
@@ -596,6 +638,7 @@ async fn finish_chunk_marks_tool_calls_reason() {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
              data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\
              \"type\":\"function\",\"function\":{\"name\":\"inventory\",\"arguments\":\"{}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
              data: [DONE]\n\n",
         ],
     ));

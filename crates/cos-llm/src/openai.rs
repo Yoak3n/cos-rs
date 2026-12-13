@@ -250,7 +250,7 @@ impl OpenAiAdapter {
 
     /// 组装请求体（OpenAI messages 投影 + stream 开关）。
     fn body(&self, request: &LlmRequest, streaming: bool) -> serde_json::Value {
-        let messages: Vec<serde_json::Value> = request
+        let mut messages: Vec<serde_json::Value> = request
             .messages
             .iter()
             .map(|message| match message {
@@ -321,6 +321,15 @@ impl OpenAiAdapter {
                 }),
             })
             .collect();
+        // `LlmRequest.system` 是独立字段（驱动只填这一处），而 OpenAI 协议没有顶层
+        // system：把它翻译成 messages 的首条 system 消息。漏了这一步，提示词会整段
+        // 静默丢失——模型照常回答、HTTP 200，日志里却看着提示词齐全。
+        if let Some(system) = &request.system {
+            messages.insert(
+                0,
+                serde_json::json!({ "role": "system", "content": system }),
+            );
+        }
         let mut body = serde_json::json!({
             "model": self.config.model,
             "messages": messages,
@@ -616,11 +625,10 @@ async fn stream_once(
             },
         }));
     }
-    // 终结分片：显式结束原因（`length` 优先——截断必须让消费方看见；
-    // 其余按有无工具块兜底：有工具 → ToolCalls，否则 Stop）
+    // 终结分片：显式结束原因（`length` → 截断；`tool_calls` → 工具轮；其余 → Stop）。
     let _ = tx.send(Ok(StreamChunk {
         delta: ChunkDelta::Finish {
-            reason: finish_reason_from(provider_finish.as_deref(), &tools),
+            reason: finish_reason_from(provider_finish.as_deref()),
         },
         usage: None,
     }));
@@ -629,16 +637,13 @@ async fn stream_once(
 
 /// 提供方 `finish_reason` → 显式结束原因。
 ///
-/// 只特判 `length`（截断）；工具块的存在仍是最可靠的 ToolCalls 判据
-/// （部分网关在有工具调用时也回 `stop`）。
-fn finish_reason_from(reason: Option<&str>, tools: &[ToolCall]) -> FinishReason {
-    if reason == Some("length") {
-        return FinishReason::Length;
-    }
-    if tools.is_empty() {
-        FinishReason::Stop
-    } else {
-        FinishReason::ToolCalls
+/// 只认提供方的原始结束原因：`length` → 截断，`tool_calls` → 工具轮，其余 → Stop。
+/// 不再用工具块兜底——网关回 `stop` 就按 stop 收束，工具块是否存在不参与判定。
+fn finish_reason_from(reason: Option<&str>) -> FinishReason {
+    match reason {
+        Some("length") => FinishReason::Length,
+        Some("tool_calls") | Some("function_call") => FinishReason::ToolCalls,
+        _ => FinishReason::Stop,
     }
 }
 
@@ -739,7 +744,7 @@ async fn single_shot(
         .find_map(|choice| choice.finish_reason.as_deref());
     chunks.push(Ok(StreamChunk {
         delta: ChunkDelta::Finish {
-            reason: finish_reason_from(provider_finish, &tool_calls),
+            reason: finish_reason_from(provider_finish),
         },
         usage: None,
     }));
@@ -781,6 +786,57 @@ mod tests {
         assert_eq!(headers.get("x-opencode-session").unwrap(), "sess-1");
         assert_eq!(headers.get("user-agent").unwrap(), "test-agent/1.0");
         assert!(headers.get("authorization").is_some(), "鉴权头仍在");
+    }
+
+    /// 驱动把系统提示放在 `LlmRequest.system`（独立字段）；OpenAI 协议没有顶层
+    /// system，必须翻译成 messages 的首条 system 消息。少了这一步，提示词整段
+    /// 静默丢失（模型照常回答、HTTP 200，日志里却看着提示词齐全）。
+    #[test]
+    fn system_prompt_is_prepended_as_a_system_message() {
+        let adapter = OpenAiAdapter::new(OpenAiConfig {
+            base_url: "https://gateway.test/v1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            streaming: false,
+            max_tokens: None,
+            input_content: vec![InputContent::Text],
+            extra_headers: Vec::new(),
+        });
+        let request = LlmRequest {
+            system: Some("你是助手".into()),
+            messages: vec![Message::User(UserMessage::new("你好"))],
+            tools: Vec::new(),
+        };
+        let body = adapter.body(&request, false);
+        let messages = body["messages"].as_array().expect("messages 数组");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "你是助手");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "你好");
+    }
+
+    /// 没有 system 时不凭空插一条空 system（保持旧请求形状）。
+    #[test]
+    fn absent_system_prompt_adds_no_message() {
+        let adapter = OpenAiAdapter::new(OpenAiConfig {
+            base_url: "https://gateway.test/v1".into(),
+            api_key: "k".into(),
+            model: "m".into(),
+            streaming: false,
+            max_tokens: None,
+            input_content: vec![InputContent::Text],
+            extra_headers: Vec::new(),
+        });
+        let request = LlmRequest {
+            system: None,
+            messages: vec![Message::User(UserMessage::new("你好"))],
+            tools: Vec::new(),
+        };
+        let body = adapter.body(&request, false);
+        let messages = body["messages"].as_array().expect("messages 数组");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
     }
 
     /// 网关在每片 delta 里显式发 `"tool_calls": null`；不能因此丢掉整片
