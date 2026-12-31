@@ -693,7 +693,22 @@ impl Plugin for MemoryPlugin {
             config.max_context_chars,
             config.keep_tail,
         )?;
-        register_digest_hook(ctx, store, config.digest_every)?;
+        register_digest_hook(ctx, store.clone(), config.digest_every)?;
+        // 启动补偿：上次退出/崩溃时持久化的待处理摘要，在后台按同样的 digest 流程重放；
+        // 不阻塞装配与对话，失败会继续保留待下一次启动。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                match store.digest_pending().await {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        eprintln!("[memory] 启动补偿完成 {count} 条待处理摘要");
+                    }
+                    Err(error) => {
+                        eprintln!("[memory] 启动补偿待处理摘要失败: {error}");
+                    }
+                }
+            });
+        }
         Ok(())
     }
 }

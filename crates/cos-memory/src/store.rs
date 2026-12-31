@@ -187,10 +187,13 @@ pub struct MemoryStore {
     llm: Arc<dyn LlmAdapter>,
     /// 串行化所有写管线（不持有数据库锁等待模型）。
     write_lock: tokio::sync::Mutex<()>,
+    /// 串行化需要长时 LLM 抽取的写管线（apply_turn/digest/转录 ingest）。
+    /// 长时网络等待只持有本锁而不持有数据库/写锁，前台显式写入不被阻塞。
+    pipeline_lock: tokio::sync::Mutex<()>,
 }
 
 /// 当前 schema 版本（SQLite `PRAGMA user_version`）。
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// 最新 schema（新库直接建；旧库迁移后补表/索引）。
 const SCHEMA: &str = "
@@ -263,6 +266,15 @@ CREATE TABLE IF NOT EXISTS topic_sources (
   topic_id TEXT NOT NULL,
   event_id TEXT NOT NULL,
   PRIMARY KEY (topic_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS pending_digests (
+  request_key    TEXT PRIMARY KEY,
+  transcript     TEXT NOT NULL,
+  ts             INTEGER NOT NULL,
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  last_error     TEXT,
+  created_at_ms  INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_topic_sources_event ON topic_sources(event_id);
 CREATE INDEX IF NOT EXISTS idx_topics_last ON topics(last_discussed_at);
@@ -372,6 +384,7 @@ impl MemoryStore {
             conn: Mutex::new(conn),
             llm,
             write_lock: tokio::sync::Mutex::new(()),
+            pipeline_lock: tokio::sync::Mutex::new(()),
         };
         store.apply_decay(now)?;
         Ok(store)
@@ -385,6 +398,11 @@ impl MemoryStore {
     /// 获取写管线串行锁（不持有数据库连接锁；LLM 调用在锁外/无连接锁下进行）。
     pub(crate) async fn begin_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.write_lock.lock().await
+    }
+
+    /// 获取长时 LLM 写管线的串行锁（不阻塞前台显式证据写入；内部也不持写锁等模型）。
+    pub(crate) async fn begin_pipeline(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.pipeline_lock.lock().await
     }
 
     /// 某主题的来源事件 ID（前台证据 ingest 的去重/追溯元数据）。
@@ -538,35 +556,7 @@ impl MemoryStore {
     /// 应用遗忘曲线：从各主题锚点结算到 `ts`，锚点推进到 `ts`（时间回拨不回退）；
     /// 低于阈值 → 删除主题行（events 保留，真相源不改）。结算与推进锚点在同一事务内完成。
     pub fn apply_decay(&self, ts: i64) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let topics = {
-            let mut statement =
-                tx.prepare("SELECT topic_id, tier, weight, weight_updated_at_ms FROM topics")?;
-            let rows = statement.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, f64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        for (topic_id, tier, weight, anchor) in topics {
-            let tier = Tier::parse(&tier)?;
-            let decayed = decayed_weight(weight, tier, anchor, ts);
-            if decayed < tier.forget_threshold() {
-                tx.execute("DELETE FROM topics WHERE topic_id = ?1", [&topic_id])?;
-            } else {
-                tx.execute(
-                    "UPDATE topics SET weight = ?1, weight_updated_at_ms = ?2 WHERE topic_id = ?3",
-                    params![decayed, anchor.max(ts), topic_id],
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        self.with_tx(|tx| decay_topics_tx(tx, ts))
     }
 
     /// 词法阻塞 Stage 1：canonical 或别名精确命中（规范化比较）。
@@ -790,6 +780,36 @@ impl MemoryStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// 在事务内结算所有主题衰减（apply_decay 与写管线提交共用）。
+pub(crate) fn decay_topics_tx(tx: &rusqlite::Transaction<'_>, ts: i64) -> Result<()> {
+    let topics = {
+        let mut statement =
+            tx.prepare("SELECT topic_id, tier, weight, weight_updated_at_ms FROM topics")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (topic_id, tier, weight, anchor) in topics {
+        let tier = Tier::parse(&tier)?;
+        let decayed = decayed_weight(weight, tier, anchor, ts);
+        if decayed < tier.forget_threshold() {
+            tx.execute("DELETE FROM topics WHERE topic_id = ?1", [&topic_id])?;
+        } else {
+            tx.execute(
+                "UPDATE topics SET weight = ?1, weight_updated_at_ms = ?2 WHERE topic_id = ?3",
+                params![decayed, anchor.max(ts), topic_id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// 行 → Topic。

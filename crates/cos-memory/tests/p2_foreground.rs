@@ -1,12 +1,15 @@
 //! P2 验收：前台证据通道（零 Agent 调用保存偏好、去重/pending、纠正、删除重放、纯读快照、预算裁剪、来源隔离）。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use cos_llm::LlmErrorCode;
+use cos_llm::{LlmAdapter, LlmError, LlmErrorCode, LlmRequest, LlmStream, StreamChunk};
 use cos_memory::{
     Evidence, EvidenceSource, IngestOutcome, MemoryStore, SnapshotKind, TopicKind, now_ms,
 };
 use cos_test_support::{MockAdapter, MockReply};
+use tokio::sync::Notify;
 
 const DAY: i64 = 86_400_000;
 
@@ -369,5 +372,148 @@ async fn expiry_and_demote_are_distinct_from_explicit_forget() {
     let outcome = store.forget("pref-quiet").await.unwrap();
     assert!(!outcome.removed_topic);
     assert_eq!(outcome.removed_events, 0);
+    cleanup(&path);
+}
+
+/// 首次 LLM 调用挂起，模拟网络重试等待；用于验证写锁未在等待期间持有。
+struct GatedAdapter {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    calls: AtomicUsize,
+}
+
+impl LlmAdapter for GatedAdapter {
+    fn id(&self) -> &str {
+        "gated"
+    }
+
+    fn stream(&self, _request: &LlmRequest) -> LlmStream {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let started = self.started.clone();
+        let release = self.release.clone();
+        Box::pin(futures::stream::once(async move {
+            if call == 0 {
+                started.notify_one();
+                release.notified().await;
+            }
+            Ok::<_, LlmError>(StreamChunk::text(EXTRACT_GUITAR))
+        }))
+    }
+}
+
+struct HangingAdapter;
+
+impl LlmAdapter for HangingAdapter {
+    fn id(&self) -> &str {
+        "hanging"
+    }
+
+    fn stream(&self, _request: &LlmRequest) -> LlmStream {
+        Box::pin(futures::stream::pending())
+    }
+}
+
+#[tokio::test]
+async fn transcript_llm_wait_does_not_block_explicit_preference() {
+    let path = temp_db("lock-not-held");
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let store = Arc::new(
+        MemoryStore::open(
+            &path,
+            Arc::new(GatedAdapter {
+                started: started.clone(),
+                release: release.clone(),
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .unwrap(),
+    );
+
+    let transcript_store = store.clone();
+    let transcript_task = tokio::spawn(async move {
+        transcript_store
+            .ingest_evidence(transcript("e-transcript", "我最近在练吉他", now_ms()))
+            .await
+    });
+    started.notified().await;
+
+    let explicit_result = tokio::time::timeout(
+        Duration::from_millis(500),
+        store.ingest_evidence(explicit("e-explicit", "回答要简短", Some("pref-answer"))),
+    )
+    .await;
+    if explicit_result.is_err() {
+        release.notify_one();
+        let _ = transcript_task.await;
+        panic!("显式偏好写入被转录 LLM 的等待阻塞（写锁不应跨网络等待持有）");
+    }
+    assert_eq!(explicit_result.unwrap().unwrap(), IngestOutcome::Applied);
+
+    release.notify_one();
+    let transcript_result = tokio::time::timeout(Duration::from_secs(5), transcript_task)
+        .await
+        .expect("转录入库应在释放后完成")
+        .expect("转录任务不应 panic");
+    assert_eq!(transcript_result.unwrap(), IngestOutcome::Applied);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn failed_digest_persists_pending_and_is_compensated_on_reopen() {
+    let path = temp_db("digest-pending");
+    {
+        let (store, _) = open(
+            &path,
+            vec![MockReply::error(LlmErrorCode::Network, "网络不可用")],
+        );
+        assert!(
+            store
+                .digest("— turn 1 —\n用户: 我最近在练吉他", 1234)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.pending_digest_count().unwrap(), 1);
+    }
+    let (reopened, adapter) = open(
+        &path,
+        vec![
+            MockReply::text(
+                r#"{"profile_notes":["用户在练吉他"],"agent_model_notes":[],"relationship_notes":[]}"#,
+            ),
+            MockReply::text(r#"{"text":"用户在练吉他"}"#),
+        ],
+    );
+    assert_eq!(reopened.digest_pending().await.unwrap(), 1);
+    assert_eq!(reopened.pending_digest_count().unwrap(), 0);
+    assert_eq!(reopened.card().unwrap().profile, "用户在练吉他");
+    assert!(adapter.exhausted());
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn digest_timeout_keeps_pending_for_next_startup() {
+    let path = temp_db("digest-timeout");
+    {
+        let store = MemoryStore::open(&path, Arc::new(HangingAdapter)).unwrap();
+        let timed = tokio::time::timeout(
+            Duration::from_millis(80),
+            store.digest("— turn 1 —\n用户: 我最近在练吉他", 4321),
+        )
+        .await;
+        assert!(timed.is_err(), "模拟退出预算超时");
+        assert_eq!(store.pending_digest_count().unwrap(), 1);
+    }
+    let (reopened, _) = open(
+        &path,
+        vec![
+            MockReply::text(
+                r#"{"profile_notes":["用户在练吉他"],"agent_model_notes":[],"relationship_notes":[]}"#,
+            ),
+            MockReply::text(r#"{"text":"用户在练吉他"}"#),
+        ],
+    );
+    assert_eq!(reopened.digest_pending().await.unwrap(), 1);
+    assert_eq!(reopened.card().unwrap().profile, "用户在练吉他");
     cleanup(&path);
 }

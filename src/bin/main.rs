@@ -190,6 +190,7 @@ async fn main() {
         agent_llm: args.agent_llm,
         agent_driver: args.agent_driver,
         patch_files: args.patch_files,
+        finish_budget: None,
     };
 
     let result = match args.mode {

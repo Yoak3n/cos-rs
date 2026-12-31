@@ -157,6 +157,9 @@ struct IngestPlan {
 
 impl MemoryStore {
     /// 前台证据入库：持久去重、pending 状态、LLM 提取与落库分离、最终变更与已处理标记同事务。
+    ///
+    /// 可靠转录需要 LLM，规划阶段只持有 pipeline 串行锁、不持有写锁，因此网络重试不会
+    /// 阻塞用户显式偏好等短路径写入；提交前在写锁内校验快照，冲突时重新规划。
     pub async fn ingest_evidence(&self, evidence: Evidence) -> Result<IngestOutcome> {
         validate_evidence(&evidence)?;
         if !matches!(
@@ -169,32 +172,79 @@ impl MemoryStore {
             )));
         }
 
-        let _write = self.begin_write().await;
-        match self.claim_event(&evidence)? {
-            Claim::Duplicate => return Ok(IngestOutcome::Duplicate),
-            Claim::Pending => {}
-        }
-
-        let result = async {
+        if evidence.source == EvidenceSource::UserExplicit {
+            // 显式偏好不需要 LLM：短路径在写锁内一次完成，不被后台抽取/重试阻塞。
+            let _write = self.begin_write().await;
+            match self.claim_event(&evidence)? {
+                Claim::Duplicate => return Ok(IngestOutcome::Duplicate),
+                Claim::Pending => {}
+            }
             let topics = self.topics()?;
-            let plan = match evidence.source {
-                EvidenceSource::UserExplicit => self.plan_explicit(&evidence, &topics),
-                EvidenceSource::ReliableTranscript => {
-                    self.plan_transcript(&evidence, &topics).await?
+            let plan = self.plan_explicit(&evidence, &topics);
+            return match self.apply_plan(&evidence, plan) {
+                Ok(()) => Ok(IngestOutcome::Applied),
+                Err(error) => {
+                    let _ = self.record_ingest_error(&evidence.event_id, &error.to_string());
+                    Err(error)
                 }
-                _ => unreachable!("validated above"),
             };
-            self.apply_plan(&evidence, plan)
         }
-        .await;
 
-        match result {
-            Ok(()) => Ok(IngestOutcome::Applied),
-            Err(error) => {
-                let _ = self.record_ingest_error(&evidence.event_id, &error.to_string());
-                Err(error)
+        // 可靠转录：先短锁认领 pending，再在无写锁状态下做 LLM 规划。
+        {
+            let _write = self.begin_write().await;
+            match self.claim_event(&evidence)? {
+                Claim::Duplicate => return Ok(IngestOutcome::Duplicate),
+                Claim::Pending => {}
             }
         }
+        let _pipeline = self.begin_pipeline().await;
+        for _ in 0..3 {
+            let card = self.card()?;
+            let topics = self.topics()?;
+            let plan = match self.plan_transcript(&evidence, &card, &topics).await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    let _ = self.record_ingest_error(&evidence.event_id, &error.to_string());
+                    return Err(error);
+                }
+            };
+            let _write = self.begin_write().await;
+            let state: Option<String> = self.with_tx(|tx| {
+                Ok(tx
+                    .query_row(
+                        "SELECT state FROM ingest_events WHERE event_id = ?1",
+                        [&evidence.event_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            })?;
+            match state.as_deref() {
+                Some("processed") => return Ok(IngestOutcome::Duplicate),
+                Some("pending") => {}
+                other => {
+                    return Err(MemoryError::Invalid(format!(
+                        "事件 {} 不在 pending 状态: {other:?}",
+                        evidence.event_id
+                    )));
+                }
+            }
+            if self.card()? != card || self.topics()? != topics {
+                drop(_write);
+                continue;
+            }
+            return match self.apply_plan(&evidence, plan) {
+                Ok(()) => Ok(IngestOutcome::Applied),
+                Err(error) => {
+                    drop(_write);
+                    let _ = self.record_ingest_error(&evidence.event_id, &error.to_string());
+                    Err(error)
+                }
+            };
+        }
+        let message = "记忆库并发更新频繁，转录证据未能安全提交";
+        let _ = self.record_ingest_error(&evidence.event_id, message);
+        Err(MemoryError::Invalid(message.into()))
     }
 
     /// 前台精简快照（纯读）：关系卡必要字段 → 已确认偏好 → 相关话题短摘要；
@@ -346,6 +396,9 @@ impl MemoryStore {
             let removed_topic = tx.execute("DELETE FROM topics WHERE topic_id = ?1", [topic_id])?;
             let cleared_summaries =
                 tx.execute("DELETE FROM session_state WHERE key LIKE 'summary:%'", [])?;
+            // 待处理摘要的转录里也可能含被删除的内容，显式删除时一并取消，避免
+            // 下次启动补偿把已删除事实重新写回关系卡。
+            tx.execute("DELETE FROM pending_digests", [])?;
 
             let mut scrubbed_ingest_events = 0usize;
             for event_id in event_ids {
@@ -426,14 +479,18 @@ impl MemoryStore {
         IngestPlan { card: None, ops }
     }
 
-    async fn plan_transcript(&self, evidence: &Evidence, topics: &[Topic]) -> Result<IngestPlan> {
+    async fn plan_transcript(
+        &self,
+        evidence: &Evidence,
+        card: &RelationCard,
+        topics: &[Topic],
+    ) -> Result<IngestPlan> {
         let ts = evidence.observed_at_ms;
-        let card = self.card()?;
         let turn = TurnPair {
             user: evidence.content.clone(),
             assistant: String::new(),
         };
-        let extraction = extract::extract(self.llm(), &card, &turn).await?;
+        let extraction = extract::extract(self.llm(), card, &turn).await?;
         let new_card = RelationCard {
             profile: extract::merge_card_section(
                 self.llm(),
@@ -455,7 +512,7 @@ impl MemoryStore {
             .await?,
             updated_at: ts,
         };
-        let card_update = (new_card != card).then_some(PlannedCard { card: new_card });
+        let card_update = (new_card != *card).then_some(PlannedCard { card: new_card });
 
         let mut working = topics.to_vec();
         let mut ops = Vec::new();
@@ -467,7 +524,8 @@ impl MemoryStore {
                     return Err(MemoryError::Invalid(format!("未知 topic_id: {topic_id}")));
                 }
             } else {
-                self.plan_resolution(&working, &fact.topic_text).await?
+                self.plan_transcript_resolution(&working, &fact.topic_text)
+                    .await?
             };
             match resolution {
                 PlannedResolution::Merge(topic_id) => {
@@ -541,7 +599,7 @@ impl MemoryStore {
         })
     }
 
-    async fn plan_resolution(
+    async fn plan_transcript_resolution(
         &self,
         topics: &[Topic],
         topic_text: &str,
@@ -815,7 +873,8 @@ impl MemoryStore {
     fn record_ingest_error(&self, event_id: &str, message: &str) -> Result<()> {
         self.with_tx(|tx| {
             tx.execute(
-                "UPDATE ingest_events SET last_error = ?1, updated_at_ms = ?2 WHERE event_id = ?3",
+                "UPDATE ingest_events SET last_error = ?1, updated_at_ms = ?2
+                 WHERE event_id = ?3 AND state = 'pending'",
                 params![message, now_ms(), event_id],
             )?;
             Ok(())

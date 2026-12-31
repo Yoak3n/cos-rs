@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::{
     ChunkDelta, ContentBlock, FinishReason, InputContent, LlmAdapter, LlmError, LlmErrorCode,
-    LlmRequest, LlmStream, Message, StreamChunk, TokenUsage, ToolCall, classify_status, truncate,
+    LlmRequest, LlmStream, Message, StreamChunk, TokenUsage, ToolCall, truncate,
 };
 use futures::StreamExt;
 use serde::Deserialize;
@@ -374,7 +374,7 @@ async fn anthropic_run(
     match anthropic_stream(&client, streaming_req, &tx, &mut sent).await {
         Ok(()) => Ok(()),
         Err(error) => {
-            if sent == 0 && error.is_retryable() {
+            if sent == 0 && error.is_retryable() && error.code != LlmErrorCode::RateLimit {
                 match anthropic_single(&client, single_req, &tx).await {
                     Ok(()) => Ok(()),
                     Err(fallback) => Err(LlmError {
@@ -400,11 +400,16 @@ async fn anthropic_stream(
     let response = client
         .execute(req)
         .await
-        .map_err(|error| LlmError::new(LlmErrorCode::Network, format!("请求失败: {error}")))?;
+        .map_err(|error| crate::classify_network_error("请求失败", &error))?;
     let status = response.status();
     if !status.is_success() {
+        let headers = response.headers().clone();
         let text = response.text().await.unwrap_or_default();
-        return Err(classify_status(status.as_u16(), &text));
+        return Err(crate::classify_http_response(
+            status.as_u16(),
+            &headers,
+            &text,
+        ));
     }
 
     let mut stream = response.bytes_stream();
@@ -544,10 +549,7 @@ async fn anthropic_stream(
                     buffer.push_str(&String::from_utf8_lossy(&bytes));
                 }
                 Some(Err(error)) => {
-                    return Err(LlmError::new(
-                        LlmErrorCode::Network,
-                        format!("流读取失败: {error}"),
-                    ));
+                    return Err(crate::classify_network_error("流读取失败", &error));
                 }
                 None => eof = true,
             }
@@ -564,16 +566,21 @@ async fn anthropic_single(
     let response = client
         .execute(req)
         .await
-        .map_err(|error| LlmError::new(LlmErrorCode::Network, format!("请求失败: {error}")))?;
+        .map_err(|error| crate::classify_network_error("请求失败", &error))?;
     let status = response.status();
     if !status.is_success() {
+        let headers = response.headers().clone();
         let text = response.text().await.unwrap_or_default();
-        return Err(classify_status(status.as_u16(), &text));
+        return Err(crate::classify_http_response(
+            status.as_u16(),
+            &headers,
+            &text,
+        ));
     }
     let raw = response
         .text()
         .await
-        .map_err(|error| LlmError::new(LlmErrorCode::Network, format!("响应读取失败: {error}")))?;
+        .map_err(|error| crate::classify_network_error("响应读取失败", &error))?;
     let completion: MessagesCompletion = serde_json::from_str(&raw).map_err(|error| {
         LlmError::new(
             LlmErrorCode::Protocol,

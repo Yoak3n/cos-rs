@@ -50,7 +50,7 @@ enum LoopError {
 /// 运行期取消句柄（标志 + 原因）。
 #[derive(Default)]
 struct AbortHandle {
-    aborted: AtomicBool,
+    aborted: Arc<AtomicBool>,
     cause: Mutex<Option<AbortCause>>,
 }
 
@@ -62,6 +62,10 @@ impl AbortHandle {
 
     fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.aborted.clone()
     }
 
     fn cause(&self) -> Option<AbortCause> {
@@ -436,7 +440,9 @@ impl AgentCore {
         let mut blocks: Vec<ContentBlock> = Vec::new();
         let mut usage = None;
         let mut finish_reason: Option<FinishReason> = None;
-        let mut stream = self.adapter.stream(&request);
+        let mut stream = self
+            .adapter
+            .stream_with_cancel(&request, Some(handle.flag()));
         while let Some(item) = stream.next().await {
             Self::check_abort(handle)?;
             match item {

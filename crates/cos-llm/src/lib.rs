@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cos_core::{Context, CoreError, CoreResult, JsonBridge, Service};
@@ -127,21 +128,263 @@ pub fn build_with_style(config: &serde_json::Value) -> Result<Arc<dyn LlmAdapter
 
 /// 按 HTTP 状态码分类错误（稳定机器码 + status 事实）：401/403 鉴权、402 配额、
 /// 429 限流、其余 4xx 参数、5xx 服务端、其他未分类。各风格适配器共用。
+///
+/// 400/401/403 等不可重试状态在文本里给出明确的配置排查提示，避免调用方
+/// 只看到裸状态码而盲目重试。
 #[cfg(feature = "adapters")]
 pub(crate) fn classify_status(status: u16, text: &str) -> LlmError {
-    let code = match status {
-        401 | 403 => LlmErrorCode::Auth,
-        402 => LlmErrorCode::Quota,
-        429 => LlmErrorCode::RateLimit,
-        400..=499 => LlmErrorCode::InvalidRequest,
-        500..=599 => LlmErrorCode::Server,
-        _ => LlmErrorCode::Other,
+    let (code, hint) = if status == 400 {
+        (
+            LlmErrorCode::InvalidRequest,
+            "请求参数/模型配置有误：请检查模型名、端点与请求参数",
+        )
+    } else if status == 401 {
+        (LlmErrorCode::Auth, "鉴权失败：请检查 API Key/凭据配置")
+    } else if status == 403 {
+        (
+            LlmErrorCode::Auth,
+            "权限不足：请检查 API Key 权限与账户配置",
+        )
+    } else if status == 402 {
+        (
+            LlmErrorCode::Quota,
+            "配额/余额不足：请检查账户额度与计费配置",
+        )
+    } else if status == 429 && is_quota_limit_text(text) {
+        (
+            LlmErrorCode::Quota,
+            "账户/套餐额度已用尽（不是瞬时限流）：请检查套餐、余额或账单配置，不应自动重试",
+        )
+    } else if status == 429 {
+        (
+            LlmErrorCode::RateLimit,
+            "请求被限流：按服务端 Retry-After 稍后重试",
+        )
+    } else if status == 408 {
+        (LlmErrorCode::Network, "请求超时：可自动重试")
+    } else if status == 409 {
+        (LlmErrorCode::Other, "请求冲突/暂时不可用：可自动重试")
+    } else if (500..=599).contains(&status) {
+        (
+            LlmErrorCode::Server,
+            "服务端错误：可自动重试；持续失败请检查服务状态",
+        )
+    } else if (400..=499).contains(&status) {
+        (LlmErrorCode::InvalidRequest, "请求被拒绝：请检查请求配置")
+    } else {
+        (LlmErrorCode::Other, "非预期 HTTP 状态")
     };
     LlmError::http(
         code,
         status,
-        format!("HTTP {status}: {}", truncate(text, 300)),
+        format!("HTTP {status}（{hint}）: {}", truncate(text, 300)),
     )
+}
+
+/// 429 里的账户/套餐额度耗尽（对照 DSH opencode provider 的不可重试清单）：
+/// 这些不是瞬时限流，重试只会浪费请求。
+#[cfg(feature = "adapters")]
+fn is_quota_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "monthly usage limit reached",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// 从响应头读取 Retry-After（兼容 `retry-after-ms`、秒数与 HTTP-date）。
+#[cfg(feature = "adapters")]
+pub(crate) fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(value) = headers.get("retry-after-ms")
+        && let Ok(text) = value.to_str()
+        && let Ok(millis) = text.trim().parse::<f64>()
+    {
+        return Some(millis.max(0.0) as u64);
+    }
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let text = value.trim();
+    if let Ok(seconds) = text.parse::<f64>() {
+        return Some((seconds.max(0.0) * 1000.0) as u64);
+    }
+    let target = parse_http_date_secs(text)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    Some((target.saturating_mul(1000).saturating_sub(now)).max(0) as u64)
+}
+
+/// 解析 HTTP-date（IMF-fixdate / RFC 850）为 Unix 秒。
+#[cfg(any(feature = "adapters", test))]
+fn parse_http_date_secs(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let (day, month, year, time) = if parts.len() == 6
+        && parts[0].ends_with(',')
+        && parts[5].eq_ignore_ascii_case("GMT")
+    {
+        (
+            parts[1].parse::<u32>().ok()?,
+            parse_http_month(parts[2])?,
+            parts[3].parse::<i64>().ok()?,
+            parts[4],
+        )
+    } else if parts.len() == 4 && parts[0].ends_with(',') && parts[3].eq_ignore_ascii_case("GMT") {
+        let date: Vec<&str> = parts[1].split('-').collect();
+        if date.len() != 3 {
+            return None;
+        }
+        let year: i64 = date[2].parse().ok()?;
+        let year = if date[2].len() == 2 {
+            if year < 70 { 2000 + year } else { 1900 + year }
+        } else {
+            year
+        };
+        (
+            date[0].parse::<u32>().ok()?,
+            parse_http_month(date[1])?,
+            year,
+            parts[2],
+        )
+    } else {
+        return None;
+    };
+    let mut clock = time.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if clock.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+#[cfg(any(feature = "adapters", test))]
+fn parse_http_month(value: &str) -> Option<u32> {
+    Some(match value.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    })
+}
+
+/// 公历日期 → 1970-01-01 起的天数（Howard Hinnant 算法）。
+#[cfg(any(feature = "adapters", test))]
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month = month as i64;
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 按 HTTP 状态 + 响应头分类（附带 Retry-After 事实）。
+#[cfg(feature = "adapters")]
+pub(crate) fn classify_http_response(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    text: &str,
+) -> LlmError {
+    let mut error = classify_status(status, text);
+    if let Some(millis) = retry_after_ms(headers)
+        && let Some(facts) = error.facts.as_mut()
+    {
+        facts.retry_after_ms = Some(millis);
+    }
+    if let Some(should_retry) = headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        })
+        && let Some(facts) = error.facts.as_mut()
+    {
+        facts.should_retry = Some(should_retry);
+    }
+    error
+}
+
+/// reqwest 错误 → 可诊断的网络错误（区分 DNS / TLS / 连接失败 / 超时）。
+#[cfg(feature = "adapters")]
+pub(crate) fn classify_network_error(context: &str, error: &reqwest::Error) -> LlmError {
+    let detail = error_chain(error);
+    let kind = if error.is_timeout() {
+        "请求超时"
+    } else {
+        classify_network_text(&detail)
+    };
+    LlmError::new(
+        LlmErrorCode::Network,
+        format!("{context}（{kind}）: {error}"),
+    )
+}
+
+#[cfg(any(feature = "adapters", test))]
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(current) = source {
+        text.push_str(" | ");
+        text.push_str(&current.to_string());
+        source = current.source();
+    }
+    text
+}
+
+#[cfg(any(feature = "adapters", test))]
+fn classify_network_text(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "请求超时"
+    } else if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("no such host")
+    {
+        "DNS 解析失败"
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        "TLS 握手/证书失败"
+    } else if lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("connection aborted")
+        || lower.contains("connect")
+        || lower.contains("broken pipe")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+    {
+        "连接失败"
+    } else {
+        "网络请求失败"
+    }
 }
 
 /// 从 Provider 端点**拉取可用模型清单**（阻塞式；Provider 插件 apply 期调用，
@@ -481,6 +724,9 @@ pub struct ProviderFacts {
     /// 提供方要求的重试延迟（毫秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// 服务端是否明确要求重试（`x-should-retry: true/false`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_retry: Option<bool>,
 }
 
 /// LLM 适配器边界错误：稳定机器码 + 人读文本 + 可选 provider 事实。
@@ -514,6 +760,7 @@ impl LlmError {
             facts: Some(ProviderFacts {
                 status: Some(status),
                 retry_after_ms: None,
+                should_retry: None,
             }),
         }
     }
@@ -522,6 +769,9 @@ impl LlmError {
     /// 未分类错误重试可能改善；鉴权/配额/参数/协议/路由错误重试不会改善（切下一个
     /// 提供方也会同样失败 → 原样传播，不浪费一次调用）。
     pub fn is_retryable(&self) -> bool {
+        if let Some(should_retry) = self.facts.as_ref().and_then(|facts| facts.should_retry) {
+            return should_retry;
+        }
         matches!(
             self.code,
             LlmErrorCode::Server
@@ -549,6 +799,18 @@ pub trait LlmAdapter: Send + Sync {
 
     /// 以流式方式执行一次请求。
     fn stream(&self, request: &LlmRequest) -> LlmStream;
+
+    /// 带取消信号的流式请求：默认实现忽略取消并调用 [`Self::stream`]。
+    /// [`RetryAdapter`] 覆写此方法，在退避等待中轮询取消标志，避免应用退出/任务取消
+    /// 被长时间重试拖住；自适应器与后备链可原样透传该信号。
+    fn stream_with_cancel(
+        &self,
+        request: &LlmRequest,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> LlmStream {
+        let _ = cancel;
+        self.stream(request)
+    }
 }
 
 /// 提供商工厂条目（inventory 静态收集，同 loader 的 `PluginRegistrar` 模式）。
@@ -694,6 +956,9 @@ pub struct LlmRegistry {
     chains: Mutex<BTreeMap<String, Vec<String>>>,
     /// 插件名 → kind（`provider_plugin!` 静态收集；plugin-llm 的 `plugin:` 引用用）。
     plugins: Mutex<BTreeMap<&'static str, &'static str>>,
+    /// 解析适配器时套用的请求层重试策略（`adapters` feature；可经宿主调整）。
+    #[cfg(feature = "adapters")]
+    retry_policy: Mutex<RetryPolicy>,
 }
 
 impl Service for LlmRegistry {
@@ -723,7 +988,32 @@ impl LlmRegistry {
             providers: Mutex::new(BTreeMap::new()),
             chains: Mutex::new(BTreeMap::new()),
             plugins: Mutex::new(plugins),
+            #[cfg(feature = "adapters")]
+            retry_policy: Mutex::new(RetryPolicy::default()),
         }
+    }
+
+    /// 设置解析适配器时套用的重试策略（返回给进程内调用方；不影响已解析的旧适配器）。
+    #[cfg(feature = "adapters")]
+    pub fn set_retry_policy(&self, policy: RetryPolicy) {
+        *self.retry_policy.lock().unwrap() = policy;
+    }
+
+    /// 当前重试策略。
+    #[cfg(feature = "adapters")]
+    pub fn retry_policy(&self) -> RetryPolicy {
+        *self.retry_policy.lock().unwrap()
+    }
+
+    /// 为解析出的适配器套请求层重试（只包裹最终解析结果，避免与后备链重复套层）。
+    #[cfg(feature = "adapters")]
+    fn with_retry(&self, adapter: Arc<dyn LlmAdapter>) -> Arc<dyn LlmAdapter> {
+        Arc::new(RetryAdapter::new(adapter, self.retry_policy()))
+    }
+
+    #[cfg(not(feature = "adapters"))]
+    fn with_retry(&self, adapter: Arc<dyn LlmAdapter>) -> Arc<dyn LlmAdapter> {
+        adapter
     }
 
     /// 程序化注册工厂（inventory 之外的补充；同名拒绝）。
@@ -977,13 +1267,13 @@ impl LlmRegistry {
                 format!("后备链 '{chain_id}' 无可用的提供商"),
             ));
         }
-        Ok(Arc::new(FallbackAdapter::new(adapters)))
+        Ok(self.with_retry(Arc::new(FallbackAdapter::new(adapters))))
     }
 
     /// 按 id 解析：先单提供商，再后备链（消费者统一入口）。
     pub fn resolve_id(&self, id: &str) -> Result<Arc<dyn LlmAdapter>, LlmError> {
         if let Some(adapter) = self.get(id) {
-            return Ok(adapter);
+            return Ok(self.with_retry(adapter));
         }
         self.resolve(id)
     }
@@ -1209,5 +1499,96 @@ impl JsonBridge for LlmRegistry {
             }
             other => Err(CoreError::Other(format!("未知 llm 桥方法: {other}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_network_text, parse_http_date_secs};
+
+    #[test]
+    fn parses_imf_fixdate_retry_after() {
+        assert_eq!(
+            parse_http_date_secs("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(parse_http_date_secs("not a date"), None);
+    }
+
+    #[test]
+    fn distinguishes_network_failure_kinds() {
+        assert_eq!(
+            classify_network_text("dns error: failed to lookup address information"),
+            "DNS 解析失败"
+        );
+        assert_eq!(
+            classify_network_text("invalid peer certificate: UnknownIssuer"),
+            "TLS 握手/证书失败"
+        );
+        assert_eq!(
+            classify_network_text("tcp connect error: Connection refused"),
+            "连接失败"
+        );
+        assert_eq!(classify_network_text("operation timed out"), "请求超时");
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn reads_retry_after_headers_in_ms() {
+        use super::retry_after_ms;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(retry_after_ms(&headers), Some(2_000));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "750".parse().unwrap());
+        assert_eq!(retry_after_ms(&headers), Some(750));
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn config_errors_are_not_retryable_and_give_hints() {
+        use super::classify_status;
+        use crate::LlmErrorCode;
+        for (status, code, hint) in [
+            (400, LlmErrorCode::InvalidRequest, "模型配置"),
+            (401, LlmErrorCode::Auth, "API Key"),
+            (403, LlmErrorCode::Auth, "权限"),
+        ] {
+            let error = classify_status(status, "bad");
+            assert_eq!(error.code, code);
+            assert!(!error.is_retryable(), "{status} 不应重试");
+            assert!(
+                error.message.contains(hint),
+                "{}: {}",
+                status,
+                error.message
+            );
+        }
+        assert!(classify_status(500, "x").is_retryable());
+        assert!(classify_status(429, "x").is_retryable());
+        assert!(classify_status(408, "x").is_retryable());
+        assert!(classify_status(409, "x").is_retryable());
+        let quota = classify_status(429, r#"{"error":{"type":"GoUsageLimitError"}}"#);
+        assert_eq!(quota.code, LlmErrorCode::Quota);
+        assert!(
+            !quota.is_retryable(),
+            "opencode 套餐额度耗尽的 429 不应重试"
+        );
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn x_should_retry_header_overrides_status_default() {
+        use super::classify_http_response;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-should-retry", "false".parse().unwrap());
+        let error = classify_http_response(503, &headers, "busy");
+        assert!(!error.is_retryable(), "服务端明确要求不重试");
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-should-retry", "true".parse().unwrap());
+        let error = classify_http_response(400, &headers, "bad");
+        assert!(error.is_retryable(), "服务端明确允许重试");
     }
 }

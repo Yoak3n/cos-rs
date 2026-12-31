@@ -31,6 +31,7 @@ fn base_config(config_path: Option<String>) -> RunConfig {
         agent_llm: None,
         agent_driver: None,
         patch_files: Vec::new(),
+        finish_budget: None,
     }
 }
 

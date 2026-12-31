@@ -259,7 +259,10 @@ fn legacy_database_migrates_anchor_once_and_keeps_weight() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(
+        version, 3,
+        "迁移后 schema 版本应推进到最新（含 pending_digests）"
+    );
     drop(conn);
 
     let store = store_at(&path);

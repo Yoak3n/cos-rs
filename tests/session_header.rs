@@ -31,6 +31,7 @@ fn config_with(session_path: &str) -> RunConfig {
         agent_llm: None,
         agent_driver: None,
         patch_files: Vec::new(),
+        finish_budget: None,
     }
 }
 

@@ -33,6 +33,9 @@ pub struct RunConfig {
     pub agent_driver: Option<String>,
     /// `--patch` 附加层（P13：按顺序应用，后覆盖先；相对 cwd 解析）。
     pub patch_files: Vec<String>,
+    /// 退出收尾中需要网络的步骤（会话末 digest）的总时间预算；`None` = 默认 15 秒。
+    /// 超时后摘要保留在待处理表中，下次启动补偿。
+    pub finish_budget: Option<std::time::Duration>,
 }
 
 /// 真实 LLM 配置（opencode-go 等 OpenAI 兼容端点）。

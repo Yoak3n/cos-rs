@@ -225,11 +225,6 @@ struct SseUsage {
     completion_tokens: u64,
 }
 
-/// 按 HTTP 状态码分类错误（共用实现见 [`crate::classify_status`]）。
-fn classify_status(status: u16, text: &str) -> LlmError {
-    crate::classify_status(status, text)
-}
-
 impl OpenAiAdapter {
     /// 由配置构造（默认请求头：Bearer + JSON）。
     pub fn new(config: OpenAiConfig) -> Self {
@@ -434,7 +429,7 @@ async fn run_request(
     match stream_once(&client, streaming_req, &tx, &mut sent).await {
         Ok(()) => Ok(()),
         Err(error) => {
-            if sent == 0 && error.is_retryable() {
+            if sent == 0 && error.is_retryable() && error.code != LlmErrorCode::RateLimit {
                 match single_shot(&client, single_req, &tx).await {
                     Ok(()) => Ok(()),
                     Err(fallback) => Err(LlmError {
@@ -460,11 +455,16 @@ async fn stream_once(
     let response = client
         .execute(req)
         .await
-        .map_err(|error| LlmError::new(LlmErrorCode::Network, format!("请求失败: {error}")))?;
+        .map_err(|error| crate::classify_network_error("请求失败", &error))?;
     let status = response.status();
     if !status.is_success() {
+        let headers = response.headers().clone();
         let text = response.text().await.unwrap_or_default();
-        return Err(classify_status(status.as_u16(), &text));
+        return Err(crate::classify_http_response(
+            status.as_u16(),
+            &headers,
+            &text,
+        ));
     }
 
     let mut stream = response.bytes_stream();
@@ -594,10 +594,7 @@ async fn stream_once(
                     buffer.push_str(&String::from_utf8_lossy(&bytes));
                 }
                 Some(Err(error)) => {
-                    return Err(LlmError::new(
-                        LlmErrorCode::Network,
-                        format!("流读取失败: {error}"),
-                    ));
+                    return Err(crate::classify_network_error("流读取失败", &error));
                 }
                 None => eof = true,
             }
@@ -656,16 +653,21 @@ async fn single_shot(
     let response = client
         .execute(req)
         .await
-        .map_err(|error| LlmError::new(LlmErrorCode::Network, format!("请求失败: {error}")))?;
+        .map_err(|error| crate::classify_network_error("请求失败", &error))?;
     let status = response.status();
     if !status.is_success() {
+        let headers = response.headers().clone();
         let text = response.text().await.unwrap_or_default();
-        return Err(classify_status(status.as_u16(), &text));
+        return Err(crate::classify_http_response(
+            status.as_u16(),
+            &headers,
+            &text,
+        ));
     }
     let raw = response
         .text()
         .await
-        .map_err(|error| LlmError::new(LlmErrorCode::Network, format!("响应读取失败: {error}")))?;
+        .map_err(|error| crate::classify_network_error("响应读取失败", &error))?;
     let completion: Completion = serde_json::from_str(&raw).map_err(|error| {
         LlmError::new(
             LlmErrorCode::Protocol,

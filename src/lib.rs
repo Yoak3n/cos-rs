@@ -406,12 +406,28 @@ pub async fn finish_with(
         .expect("刚装配")
         .verify(agent.session());
 
-    // 会话末 digest 收尾（M3，记忆插件装配时）：统计 + 转录 → 卡三段注记（慢路径）
+    // 会话末 digest 收尾（M3，记忆插件装配时）：统计 + 转录 → 卡三段注记（慢路径）。
+    // 退出必须设置总时间预算：摘要本身会在开始时持久化待处理状态，超时后下次启动补偿，
+    // 不能因为请求层重试让退出流程卡住。
     #[cfg(feature = "memory")]
     if let Ok(store) = root.get::<MemoryStore>() {
         let transcript = transcript_of(agent.session());
-        if let Err(error) = store.digest(&transcript, cos_memory::now_ms()).await {
-            eprintln!("[memory] 会话末 digest 失败: {error}");
+        let budget = config
+            .finish_budget
+            .unwrap_or(std::time::Duration::from_secs(15));
+        match tokio::time::timeout(budget, store.digest(&transcript, cos_memory::now_ms())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!(
+                    "[memory] 会话末 digest 失败（已持久化待处理状态，下次启动补偿）: {error}"
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[memory] 会话末 digest 超过退出时间预算 {:?}（已保留待处理状态，下次启动补偿）",
+                    budget
+                );
+            }
         }
     }
 

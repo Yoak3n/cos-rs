@@ -99,6 +99,7 @@ async fn main() -> Result<(), cos::AppError> {
         agent_llm: None,
         agent_driver: None,
         patch_files: Vec::new(),
+        finish_budget: None,
     };
     let assembled = assemble(&config).await?;
     println!(

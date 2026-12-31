@@ -494,3 +494,13 @@ cos-core 公开 API 一律返回 `CoreError`（thiserror）；插件内部实现
   使用自定义 `base_url` 时不自动改写。
 - **验证**：插件单测 10 项（目录、端点、api style、显式 base_url 覆盖、会话头等）
   通过；真实 OpenAI 兼容端点以假 Key 请求返回 401 authentication_error。
+
+## 请求可靠性与退出/记忆锁修复（2026-12-31，对照 DSH opencode provider）
+
+- **统一重试入口**：`LlmRegistry::resolve_id` / `resolve` 给最终解析结果套 `RetryAdapter`（单个 provider 或整条 fallback 链只套一次），调用方可用 `LlmRegistry::set_retry_policy` 调整策略；`build`/`register` 本身不隐式重试，避免测试 mock 与自定义嵌入被意外拖慢。
+- **重试策略**：默认总尝试 11 次（首次 + 最多重试 10 次），退避 500ms / 1s / 2s… 指数增长，±20% 随机抖动，单次封顶 10s，总等待预算 120s；服务端 `Retry-After`（支持 `retry-after-ms`、秒数、IMF-fixdate/RFC850）原样遵循且不叠加抖动；若 Retry-After 超过单次封顶则停止重试并交付错误。`RetryPolicy` 增加 `jitter_ratio`/`max_total_delay`。
+- **错误分类**：适配器按状态码给出配置排查提示：400 参数/模型配置、401 API Key/凭据、403 权限/账户、402 配额/计费、429 限流、5xx 服务端可重试、其他 4xx 不盲目重试；429 中 OpenCode 的 `GoUsageLimitError`/`FreeUsageLimitError`/`Monthly usage limit reached`/`available balance`/`insufficient_quota`/`out of budget`/`quota exceeded`/`billing` 归为不可重试的 `Quota`（对照 DSH opencode provider）。`x-should-retry` 头可覆盖状态默认；请求层错误消息区分请求超时、DNS 解析失败、TLS 握手/证书失败、连接失败。
+- **取消与退出预算**：401/403/400 不进入重试；429 不再在适配器内立即非流式重试（等待 Retry-After 后再试）；`LlmAdapter` 新增默认 `stream_with_cancel`，agent loop 传入取消句柄，`RetryAdapter` 在退避等待中以 50ms 粒度轮询取消标志，退出/取消不必等完整退避；`RunConfig::finish_budget`（缺省 15s）限制会话末 digest 的网络时间，超时保留待处理状态。
+- **摘要补偿**：schema v3 新增 `pending_digests`；`MemoryStore::digest` 开始即持久化待处理摘要（同一事务删除/提交），失败/超时/崩溃保留并记录 attempts/last_error；`plugin-memory` 启动时后台执行 `digest_pending` 补偿；显式 `forget` 同时取消待处理摘要，避免已删除事实被补偿写回。
+- **记忆锁纪律**：`MemoryStore` 增加独立 `pipeline_lock` 串行化需要 LLM 的写管线；`apply_turn`/`digest`/可靠转录 ingest 的 LLM 调用全部在写锁外，仅提交时短暂持写锁并校验快照（冲突有界重规划）；前台 UserExplicit 偏好写入不经过 LLM，不会被后台网络重试阻塞。
+- **验证**：新增 retry 测试（10 次重试、5xx、400 不重试、Retry-After 超上限、时间预算耗尽、取消中断退避、抖动范围）、cos-llm 状态/头/日期/网络分类单测、cos-memory 锁未持有期间显式写入完成、摘要失败/超时持久化与重开补偿测试；`cargo fmt --all -- --check`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo check -p cos --no-default-features` 全通过。
