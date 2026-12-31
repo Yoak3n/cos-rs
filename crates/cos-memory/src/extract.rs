@@ -212,33 +212,6 @@ pub(crate) fn parse_json_output<T: for<'de> Deserialize<'de>>(
     )))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_json_output;
-
-    #[test]
-    fn parses_json_embedded_in_reasoning_text() {
-        // 推理模型把 JSON 混在 reasoning 文本里（opencode 网关实测行为）
-        let text = "让我想想\n用户喜欢咖啡。\n\
-                    {\"facts\":[{\"kind\":\"user\",\"action\":\"new\",\
-                    \"topic_text\":\"咖啡偏好\",\"statement\":\"用户喜欢手冲咖啡\"}],\
-                    \"card_notes\":{}}\n好的。";
-        #[derive(serde::Deserialize)]
-        struct Raw {
-            facts: Vec<serde_json::Value>,
-        }
-        let raw: Raw = parse_json_output(text, "测试").unwrap();
-        assert_eq!(raw.facts.len(), 1);
-    }
-
-    #[test]
-    fn parse_failure_reports_head() {
-        let result: Result<serde_json::Value, _> = parse_json_output("完全没有 JSON", "测试");
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("不是合法 JSON"), "{error}");
-    }
-}
-
 /// 提取：关系卡 + turn pair → 字面事实 + 卡注记。
 pub(crate) async fn extract(
     llm: &Arc<dyn LlmAdapter>,
@@ -426,4 +399,31 @@ pub(crate) async fn digest_notes(
         agent_model: raw.agent_model_notes,
         relationship: raw.relationship_notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_json_output;
+
+    #[test]
+    fn parses_json_embedded_in_reasoning_text() {
+        // 推理模型把 JSON 混在 reasoning 文本里（opencode 网关实测行为）
+        let text = "让我想想\n用户喜欢咖啡。\n\
+                    {\"facts\":[{\"kind\":\"user\",\"action\":\"new\",\
+                    \"topic_text\":\"咖啡偏好\",\"statement\":\"用户喜欢手冲咖啡\"}],\
+                    \"card_notes\":{}}\n好的。";
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            facts: Vec<serde_json::Value>,
+        }
+        let raw: Raw = parse_json_output(text, "测试").unwrap();
+        assert_eq!(raw.facts.len(), 1);
+    }
+
+    #[test]
+    fn parse_failure_reports_head() {
+        let result: Result<serde_json::Value, _> = parse_json_output("完全没有 JSON", "测试");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("不是合法 JSON"), "{error}");
+    }
 }
