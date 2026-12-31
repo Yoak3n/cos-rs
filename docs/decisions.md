@@ -471,3 +471,23 @@ cos-core 公开 API 一律返回 `CoreError`（thiserror）；插件内部实现
   `config_base_dir`，则同一数据目录/配置总是打开同一数据库。
 - **验证**：`ConfigBaseDir::resolve` 单测；`plugin-memory` 测试验证相对路径落入基准
   目录；`cos` 集成测试验证 `config_base_dir` 与配置目录分离时 DB 仍落在基准目录。
+
+## OpenCode Go 网关与模型目录更新（2026-12-31）
+
+- **官方端点**：OpenCode Console 文档（<https://opencode.ai/docs/console/harnesses>）
+  将 Go 基地址改为 `https://opencode.ai/inference/go`：Chat Completions / Responses
+  路径为 `/openai/v1/...`，Anthropic Messages 路径为 `/anthropic/v1/...`。插件默认常量
+  `GO_BASE_URL` 更新为 OpenAI 基地址，新增 `GO_ANTHROPIC_BASE_URL`；模型目录按 api style
+  选择对应基地址。`plan: go` 的显式 `base_url` 仍可整体覆盖。
+- **模型目录**：按 `https://opencode.ai/zen/go/v1/models`（仍返回最新 Go 可用列表）
+  更新为 2026-12 目录：新增 `deepseek-v4.1-flash`（替代 `deepseek-v4-flash`）、
+  `deepseek-v4.1-flash-fast`、`glm-5.3-flash`、`glm-5.4`、`grok-4.7`、`gpt-6-luna`、
+  `claude-haiku-5-5`、`kimi-k3.1-pro`、`kimi-k3.2-flash`、`mimo-v2.6-*`、
+  `minimax-m3.1-flash`、`minimax-m4`、`qwen3.8-flash`、`qwen4-max`、`hy4*` 等，
+  移除已不在 Go 列表中的旧 id。未启用适配器支持的风格（Gemini Google、systemone、
+  embeddings）不写入内置目录，仍可通过 `config.models` 自行扩展。
+- **兼容迁移**：minicpm-o 桌面端启动时会把保存配置中已下线的 Go 模型 id（如
+  `deepseek-v4-flash`）按映射迁移到当前目录中的替代模型；使用自定义 `base_url` 时
+  不自动改写。
+- **验证**：插件单测 10 项（目录、端点、api style、显式 base_url 覆盖、会话头等）
+  通过；真实 OpenAI 兼容端点以假 Key 请求返回 401 authentication_error。

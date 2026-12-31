@@ -7,8 +7,8 @@ use cos_llm::{LlmRegistry, LlmRequest, ModelDefaults};
 use cos_test_support::{ChatReply, ScriptedChatServer};
 use futures::StreamExt;
 use plugin_opencode_provider::{
-    BUILTIN_MODELS, GO_BASE_URL, OPENCODE_KIND, OpencodePlugin, OpencodePluginConfig, ZEN_BASE_URL,
-    catalog_with, resolve_base_url,
+    BUILTIN_MODELS, GO_ANTHROPIC_BASE_URL, GO_BASE_URL, OPENCODE_KIND, OpencodePlugin,
+    OpencodePluginConfig, ZEN_BASE_URL, catalog_with, resolve_base_url,
 };
 use serde_json::json;
 
@@ -42,7 +42,7 @@ fn builtin_catalog_covers_go_and_zen_models_with_own_endpoints() {
     // go 模型 → go 端点；zen 模型 → zen 端点（目录按模型区分，不与套餐混用）
     let go = BUILTIN_MODELS
         .iter()
-        .find(|entry| entry.model == "deepseek-v4-flash")
+        .find(|entry| entry.model == "deepseek-v4.1-flash")
         .expect("内置 go 模型");
     assert_eq!(go.base_url, GO_BASE_URL);
     assert_eq!(go.api_style, "openai");
@@ -59,7 +59,7 @@ fn builtin_catalog_covers_go_and_zen_models_with_own_endpoints() {
     assert_eq!(defaults.defaults["streaming"], false);
 }
 
-/// go 套餐模型按官方 API 文档标注 api style（同一 base_url，路径由风格决定）。
+/// go 套餐模型按官方 API 文档标注 api style 与对应网关基地址。
 #[test]
 fn builtin_go_catalog_marks_per_model_api_styles() {
     let style_of = |model: &str| {
@@ -72,27 +72,31 @@ fn builtin_go_catalog_marks_per_model_api_styles() {
     // chat/completions（openai）
     assert_eq!(style_of("glm-5.3"), "openai");
     assert_eq!(style_of("kimi-k3"), "openai");
-    assert_eq!(style_of("deepseek-v4-flash"), "openai");
-    assert_eq!(style_of("hy3"), "openai");
+    assert_eq!(style_of("deepseek-v4.1-flash"), "openai");
+    assert_eq!(style_of("hy4"), "openai");
     // /messages（anthropic）
     assert_eq!(style_of("minimax-m3"), "anthropic");
     assert_eq!(style_of("qwen3.8-max"), "anthropic");
     // /responses（responses）
-    assert_eq!(style_of("grok-4.5"), "responses");
+    assert_eq!(style_of("grok-4.7"), "responses");
     assert_eq!(style_of("gpt-5.6-luna"), "responses");
-    // 三种风格在同一 base_url 下并存
-    assert!(
-        BUILTIN_MODELS
-            .iter()
-            .filter(|entry| entry.group == "go")
-            .all(|entry| entry.base_url == GO_BASE_URL)
-    );
+    // OpenAI/Responses 共用 openai 基地址；Anthropic 使用独立基地址。
+    for entry in BUILTIN_MODELS.iter().filter(|entry| entry.group == "go") {
+        match entry.api_style {
+            "anthropic" => assert_eq!(entry.base_url, GO_ANTHROPIC_BASE_URL, "{}", entry.model),
+            "openai" | "responses" => {
+                assert_eq!(entry.base_url, GO_BASE_URL, "{}", entry.model)
+            }
+            other => panic!("未预期 api style: {other}"),
+        }
+    }
+    assert_ne!(GO_BASE_URL, GO_ANTHROPIC_BASE_URL);
 }
 
 #[test]
 fn config_models_override_builtin_catalog() {
     let extra = vec![ModelDefaults {
-        model: "deepseek-v4-flash".into(),
+        model: "deepseek-v4.1-flash".into(),
         group: Some("go".into()),
         defaults: json!({ "base_url": "https://my-gateway/v1", "api_style": "openai" }),
     }];
@@ -247,7 +251,7 @@ async fn default_session_header_reaches_provider_request() {
         .build(
             OPENCODE_KIND,
             &json!({
-                "model": "deepseek-v4-flash",
+                "model": "deepseek-v4.1-flash",
                 "base_url": format!("http://{addr}/v1"),
             }),
         )
@@ -276,7 +280,7 @@ async fn plugin_base_url_overrides_builtin_model_endpoint() {
         OpencodePlugin.apply(&ctx, &config).unwrap();
         let registry = ctx.get::<LlmRegistry>().unwrap();
         let adapter = registry
-            .build(OPENCODE_KIND, &json!({ "model": "deepseek-v4-flash" }))
+            .build(OPENCODE_KIND, &json!({ "model": "deepseek-v4.1-flash" }))
             .unwrap();
         let mut stream = adapter.stream(&LlmRequest::default());
         while let Some(item) = stream.next().await {

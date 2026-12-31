@@ -73,26 +73,27 @@ patch 定位不到目标（错误列出可用条目 id）、名称不匹配、in
 `build` 时**三级合并**：插件级套餐兜底 < 模型级目录 < 条目 config，随后按合并配置的
 `api_style` **分发到对应风格适配器**（[`cos_llm::build_with_style`]，路径后缀由风格
 决定：`openai` → `/chat/completions`、`anthropic` → `/messages`、`responses` →
-`/responses`——opencode-go 内部三种端点并存，同一 `https://opencode.ai/zen/go/v1`
-base_url）。它是 `--llm-*` 与 `kind: opencode` 可用的前提；llm 配置里用
+`/responses`——opencode-go 内部三种端点并存；Go 的 OpenAI 风格基地址为
+`https://opencode.ai/inference/go/openai/v1`，Anthropic 风格为
+`https://opencode.ai/inference/go/anthropic/v1`）。它是 `--llm-*` 与 `kind: opencode` 可用的前提；llm 配置里用
 `plugin: opencode-provider` 直接引用本插件（kind 自动解析，模型从目录选择）。
 
 | 配置字段 | 缺省 | 说明 |
 | --- | --- | --- |
-| `plan` | `go` | 套餐兜底端点：`go`（OpenCode Go 订阅制，`https://opencode.ai/zen/go/v1`）/ `zen`（Zen 按量，`https://opencode.ai/zen/v1`）；**模型目录命中时以目录为准** |
+| `plan` | `go` | 套餐兜底：`go`（OpenCode Go 订阅制，OpenAI 风格 `https://opencode.ai/inference/go/openai/v1`；Anthropic 风格见模型目录）/ `zen`（Zen 按量，`https://opencode.ai/zen/v1`）；**模型目录命中时以目录为准** |
 | `base_url` | 套餐端点 | 显式设置时覆盖内置模型目录的模型端点（`config.models` 中逐模型 `base_url` 仍可再覆盖）；未设置时按套餐/模型目录默认 |
 | `api_key` | — | **插件级 api_key**：provider 条目可省略（条目仍可覆盖）；支持 `${ENV_VAR}` 展开（如 `${OPENCODE_API_KEY}`，缺失 fail loud），密钥不进文件 |
 | `models` | 内置目录 | 模型目录**追加/覆盖**（同名模型后者生效）：`- { model: <id>, group?/defaults: { base_url, api_style, api_key, streaming, max_tokens, input_content, ... } }`；`group` 为分组标签（如 `go`/`zen` 套餐，llm 条目的 `group:` 选择用） |
-| `models_endpoint` | — | **模型清单拉取端点**（opt-in）：apply 时 GET（如 `https://opencode.ai/zen/go/v1/models`）拉取 Provider 可用模型并入目录（内置 < 拉取 < `config.models`）；网络失败 fail loud |
+| `models_endpoint` | — | **模型清单拉取端点**（opt-in）：apply 时 GET（如 `https://opencode.ai/inference/go/v1/models`）拉取 Provider 可用模型并入目录（内置 < 拉取 < `config.models`）；网络失败 fail loud |
 | `models_api_style` | `openai` | 拉取模型的默认 api style（可经 `config.models` 逐模型覆盖） |
 
 内置目录（go 套餐按官方 API 文档标注 api style；示例性，可按需扩展）：
 
 | 模型 | 套餐 | api_style | 端点路径 |
 | --- | --- | --- | --- |
-| `glm-5.3` / `kimi-k3` / `deepseek-v4-flash` / `hy3` 等 | go | openai | `/chat/completions` |
-| `minimax-m3` / `qwen3.8-max` 等 | go | anthropic | `/messages` |
-| `grok-4.5` / `gpt-5.6-luna` | go | responses | `/responses` |
+| `glm-5.3` / `kimi-k3` / `deepseek-v4.1-flash` / `hy4` 等 | go | openai | `/chat/completions` |
+| `claude-haiku-5-5` / `minimax-m3` / `qwen3.8-max` 等 | go | anthropic | `/messages` |
+| `grok-4.7` / `gpt-5.6-luna` | go | responses | `/responses` |
 | `deepseek-v4-flash-free` | zen | openai | `/chat/completions` |
 
 `api_style` 是**按模型声明**的（同一 kind 内不同模型可各用不同风格）；未知风格 →
@@ -111,7 +112,7 @@ fail loud 列出已注册 styles（`cos_llm::register_api_style` 可注册自定
       - { model: my-model, defaults: { base_url: "https://my-gateway/v1",
                                        api_style: "openai", streaming: false } }
     # 从 Provider 拉取模型清单（opt-in；网络失败 fail loud）
-    # models_endpoint: "https://opencode.ai/zen/go/v1/models"
+    # models_endpoint: "https://opencode.ai/inference/go/v1/models"
     # models_api_style: "openai"
 ```
 
@@ -185,7 +186,7 @@ providers:
   # 省略模型（无 group）→ 插件目录全量展开（聚合默认）：每个模型注册 <id>.<model>，条目 id 成为组链
   # - { id: all, plugin: opencode-provider }
   # 单模型 → 注册 id = 条目 id
-  - { id: main, plugin: opencode-provider, model: deepseek-v4-flash }
+  - { id: main, plugin: opencode-provider, model: deepseek-v4.1-flash }
   # 显式批量 → 只展开列出的模型
   - { id: free, plugin: opencode-provider, models: [deepseek-v4-flash-free] }
   # kind 直接指定（向后兼容）：模型未命中目录时回落到插件级默认
@@ -318,7 +319,7 @@ providers:
 - name: todo
 ```
 ```bash
-cos --config cordis.yml --llm-base-url https://.../v1 --llm-model deepseek-v4-flash --llm-api-key $KEY
+cos --config cordis.yml --llm-base-url https://.../v1 --llm-model deepseek-v4.1-flash --llm-api-key $KEY
 ```
 
 ### 全 yml 配置（真实 LLM + 工具 + 记忆）

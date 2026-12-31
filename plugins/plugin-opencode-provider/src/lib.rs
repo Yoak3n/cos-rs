@@ -14,13 +14,14 @@
 //! （`base_url` / `api_style` / `streaming` / `max_tokens` 等）——go 与 zen 套餐的
 //! 模型清单与端点**不一致**，目录按模型区分；`build` 时三级合并（插件级套餐端点 <
 //! 模型级目录 < 条目 config），provider 条目通常只需写 `model` + `api_key`：
-//! - `plan: go`  → `https://opencode.ai/zen/go/v1`（OpenCode Go 订阅制网关）；
+//! - `plan: go`  → Console Go 网关：OpenAI 风格 `https://opencode.ai/inference/go/openai/v1`，
+//!   Anthropic 风格 `https://opencode.ai/inference/go/anthropic/v1`；
 //! - `plan: zen` → `https://opencode.ai/zen/v1`（Zen 按量网关）；
 //! - `config.api_key` 为**插件级 api_key**（支持 `${ENV_VAR}` 展开）——条目可省略
 //!   `api_key`（条目仍可覆盖）；模型目录条目内也可带 api_key（模型级）；
 //! - `config.models` 可**追加/覆盖**目录条目（同名模型后者生效）——新模型或私有网关
-//!   无需改代码；每个模型可独立指定端点与 api 风格（`api_style` 字段已预留，
-//!   当前适配器实现 `openai` 风格，其余风格待适配器扩展）。
+//!   无需改代码；每个模型可独立指定端点与 api 风格（当前适配器支持
+//!   `openai` / `anthropic` / `responses` 三种风格）。
 //! - 插件级默认注入 `extra_headers.x-opencode-session = "cos-<pid>"`（OpenCode Go
 //!   网关要求）；openai / anthropic / responses 适配器都会发送 `extra_headers`。
 //!
@@ -38,8 +39,14 @@ use cos_core::{Context, CoreError, Plugin, PluginTier, Validate};
 use cos_llm::{LlmRegistry, ModelDefaults, expand_env};
 use serde::Deserialize;
 
-/// OpenCode Go 订阅制网关端点（`plan: go`）。
-pub const GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
+/// OpenCode Go 的 OpenAI 兼容网关基地址（`plan: go`；Chat Completions / Responses）。
+///
+/// 官方 Console 文档（<https://opencode.ai/docs/console/harnesses>）：
+/// Go 基地址为 `https://opencode.ai/inference/go`，OpenAI 路径再追加
+/// `/openai/v1`。
+pub const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+/// OpenCode Go 的 Anthropic Messages 网关基地址（`plan: go`）。
+pub const GO_ANTHROPIC_BASE_URL: &str = "https://opencode.ai/inference/go/anthropic/v1";
 /// Zen 按量网关端点（`plan: zen`）。
 pub const ZEN_BASE_URL: &str = "https://opencode.ai/zen/v1";
 
@@ -59,7 +66,7 @@ pub struct BuiltinModel {
     pub model: &'static str,
     /// 所属分组（套餐）：`"go"` 或 `"zen"`——provider 条目 `group:` 按组选择/展开。
     pub group: &'static str,
-    /// 该模型的端点（风格决定路径后缀，base_url 同一）。
+    /// 该模型的端点（不同 api 风格可能使用不同厂商前缀的 base_url）。
     pub base_url: &'static str,
     /// api style（openai / anthropic / responses）。
     pub api_style: &'static str,
@@ -69,7 +76,7 @@ pub struct BuiltinModel {
     pub max_tokens: u32,
 }
 
-/// 目录条目构造（const）：同一套餐统一端点/流式/预算，只差模型与风格。
+/// 目录条目构造（const）：默认流式关闭、输出预算 4096；端点与风格逐模型指定。
 const fn entry(
     model: &'static str,
     group: &'static str,
@@ -88,33 +95,47 @@ const fn entry(
 
 /// 内置模型目录（**go/zen 分组**：go 与 zen 的模型清单/端点不一致，按组维护）。
 ///
-/// go 套餐模型按官方 API 文档标注各自 **api style**：GLM/Kimi/DeepSeek/MiMo/Hy3 →
-/// `openai`（`/chat/completions`）、MiniMax/Qwen → `anthropic`（`/messages`）、
-/// Grok/GPT → `responses`（`/responses`）——同一 `https://opencode.ai/zen/go/v1`
-/// base_url，路径由风格决定。可用模型查询：`available_models()`（全量）/
+/// go 套餐模型按官方模型列表标注各自 **api style**：GLM/Kimi/DeepSeek/MiMo/Hy →
+/// `openai`（`/chat/completions`）、Anthropic 系 MiniMax/Qwen/Claude → `anthropic`
+/// （`/messages`）、Grok/GPT → `responses`（`/responses`）。OpenAI 基地址为
+/// `https://opencode.ai/inference/go/openai/v1`，Anthropic 基地址为
+/// `https://opencode.ai/inference/go/anthropic/v1`。可用模型查询：`available_models()`（全量）/
 /// `models_in_group(group)`（按组）；provider 条目省略模型时可按 `group:` 展开。
 pub const BUILTIN_MODELS: &[BuiltinModel] = &[
-    // ---- go 套餐（订阅制，opencode.ai/zen/go/v1）----
-    entry("grok-4.5", "go", GO_BASE_URL, "responses"),
-    entry("gpt-5.6-luna", "go", GO_BASE_URL, "responses"),
-    entry("glm-5.3", "go", GO_BASE_URL, "openai"),
-    entry("glm-5.2", "go", GO_BASE_URL, "openai"),
-    entry("glm-5.1", "go", GO_BASE_URL, "openai"),
-    entry("kimi-k3", "go", GO_BASE_URL, "openai"),
-    entry("kimi-k2.7-code", "go", GO_BASE_URL, "openai"),
-    entry("kimi-k2.6", "go", GO_BASE_URL, "openai"),
+    // ---- go 套餐（订阅制，Console Go 网关）----
+    // 2026-12 官方模型列表：每个模型按原生 API 选择风格与端点；
+    // Gemini / systemone / embeddings 等本适配器不支持的风格不纳入目录。
+    entry("deepseek-v4.1-flash", "go", GO_BASE_URL, "openai"),
+    entry("deepseek-v4.1-flash-fast", "go", GO_BASE_URL, "openai"),
     entry("deepseek-v4-pro", "go", GO_BASE_URL, "openai"),
-    entry("deepseek-v4-flash", "go", GO_BASE_URL, "openai"),
-    entry("mimo-v2.5", "go", GO_BASE_URL, "openai"),
-    entry("mimo-v2.5-pro", "go", GO_BASE_URL, "openai"),
-    entry("minimax-m3", "go", GO_BASE_URL, "anthropic"),
-    entry("minimax-m2.7", "go", GO_BASE_URL, "anthropic"),
-    entry("minimax-m2.5", "go", GO_BASE_URL, "anthropic"),
-    entry("qwen3.8-max", "go", GO_BASE_URL, "anthropic"),
-    entry("qwen3.7-max", "go", GO_BASE_URL, "anthropic"),
-    entry("qwen3.7-plus", "go", GO_BASE_URL, "anthropic"),
-    entry("qwen3.6-plus", "go", GO_BASE_URL, "anthropic"),
-    entry("hy3", "go", GO_BASE_URL, "openai"),
+    entry("glm-5.3", "go", GO_BASE_URL, "openai"),
+    entry("glm-5.3-flash", "go", GO_BASE_URL, "openai"),
+    entry("glm-5.4", "go", GO_BASE_URL, "openai"),
+    entry("grok-4.7", "go", GO_BASE_URL, "responses"),
+    entry("gpt-5.6-luna", "go", GO_BASE_URL, "responses"),
+    entry("gpt-6-luna", "go", GO_BASE_URL, "responses"),
+    entry("claude-haiku-5-5", "go", GO_ANTHROPIC_BASE_URL, "anthropic"),
+    entry("kimi-k3", "go", GO_BASE_URL, "openai"),
+    entry("kimi-k3.1-pro", "go", GO_BASE_URL, "openai"),
+    entry("kimi-k3.2-flash", "go", GO_BASE_URL, "openai"),
+    entry("mimo-v2.6-flash", "go", GO_BASE_URL, "openai"),
+    entry("mimo-v2.6-pro", "go", GO_BASE_URL, "openai"),
+    entry("minimax-m3", "go", GO_ANTHROPIC_BASE_URL, "anthropic"),
+    entry("minimax-m3.1-flash", "go", GO_BASE_URL, "openai"),
+    entry("minimax-m4", "go", GO_BASE_URL, "openai"),
+    entry("qwen3.8-max", "go", GO_ANTHROPIC_BASE_URL, "anthropic"),
+    entry("qwen3.8-flash", "go", GO_ANTHROPIC_BASE_URL, "anthropic"),
+    entry("qwen3.7-plus", "go", GO_ANTHROPIC_BASE_URL, "anthropic"),
+    entry("qwen4-max", "go", GO_ANTHROPIC_BASE_URL, "anthropic"),
+    entry("hy4", "go", GO_BASE_URL, "openai"),
+    entry("hy4-flash", "go", GO_BASE_URL, "openai"),
+    entry("longcat-2.5", "go", GO_BASE_URL, "openai"),
+    entry("step-5", "go", GO_BASE_URL, "openai"),
+    entry("muse-ember-1.1", "go", GO_BASE_URL, "responses"),
+    entry("subq-savant-1.4", "go", GO_BASE_URL, "responses"),
+    entry("subq-savant-1.5", "go", GO_BASE_URL, "responses"),
+    entry("iceman-contributor-free", "go", GO_BASE_URL, "openai"),
+    entry("beam-contributor", "go", GO_BASE_URL, "openai"),
     // ---- zen 套餐（按量，opencode.ai/zen/v1）----
     entry("deepseek-v4-flash-free", "zen", ZEN_BASE_URL, "openai"),
 ];
@@ -195,7 +216,7 @@ pub struct OpencodePluginConfig {
     /// 模型目录追加/覆盖（同名模型后者生效；字段见 [`ModelDefaults`]）。
     pub models: Vec<ModelDefaults>,
     /// **模型清单拉取端点**（opt-in）：apply 时 GET 该端点（如
-    /// `https://opencode.ai/zen/go/v1/models`）拉取 Provider 可用模型，并入目录
+    /// `https://opencode.ai/inference/go/v1/models`）拉取 Provider 可用模型，并入目录
     /// （位置：内置目录 < 拉取 < `config.models` 显式覆盖）。网络失败 → fail loud。
     pub models_endpoint: Option<String>,
     /// 拉取模型的默认 api style（缺省 `"openai"`；可后续经 `config.models` 逐模型覆盖）。

@@ -46,7 +46,7 @@ async fn config_base_dir_anchors_relative_memory_db() {
     let config_path = config_dir.join("cordis.yml");
     std::fs::write(
         &config_path,
-        "- name: opencode-provider\n  config:\n    api_key: k\n- name: llm\n  config:\n    providers:\n      - { id: m1, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4-flash\" } }\n    chains:\n      - { id: main, providers: [m1] }\n- name: memory\n  config:\n    db_path: relative-memory.db\n    llm: main\n",
+        "- name: opencode-provider\n  config:\n    api_key: k\n- name: llm\n  config:\n    providers:\n      - { id: m1, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4.1-flash\" } }\n    chains:\n      - { id: main, providers: [m1] }\n- name: memory\n  config:\n    db_path: relative-memory.db\n    llm: main\n",
     )
     .unwrap();
     let mut config = base_config(Some(config_path.to_string_lossy().into_owned()));
@@ -66,7 +66,7 @@ async fn config_base_dir_anchors_relative_memory_db() {
 
 /// opencode provider 条目（plugin 引用方式：引用 opencode-provider 插件，模型选自其目录；
 /// 端口仅为占位——assemble 不发请求）。
-const OPENCODE_PROVIDER: &str = "{ id: m1, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4-flash\" } }";
+const OPENCODE_PROVIDER: &str = "{ id: m1, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4.1-flash\" } }";
 
 /// 临时 yml：opencode Provider 插件 + llm 插件（providers 可指定）。
 fn write_llm_yml(name: &str, providers: &str) -> String {
@@ -193,7 +193,7 @@ async fn single_provider_is_auto_used_without_chain() {
 #[tokio::test]
 async fn multiple_providers_without_chain_fail_startup() {
     // 多提供商无链 → 不自动猜（避免猜错意图）→ 不创建 agent；agent() 报引导错误
-    let second = "{ id: m2, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4-flash\" } }";
+    let second = "{ id: m2, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4.1-flash\" } }";
     let path = write_llm_yml(
         "assemble-multi",
         &format!("      - {OPENCODE_PROVIDER}\n      - {second}"),
