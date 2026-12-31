@@ -258,3 +258,32 @@ async fn default_session_header_reaches_provider_request() {
     }
     server.join().unwrap();
 }
+
+/// 显式插件级 base_url 必须覆盖内置模型目录自带的端点。
+#[tokio::test]
+async fn plugin_base_url_overrides_builtin_model_endpoint() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let server = ScriptedChatServer::spawn_with_key(
+            vec![ChatReply::Text("ok".into())],
+            Some("sk-local".into()),
+        )
+        .await;
+        let ctx = Context::root();
+        ctx.provide(LlmRegistry::new(&ctx)).unwrap();
+        let mut config = config(Some("go"));
+        config.base_url = Some(format!("http://127.0.0.1:{}/v1", server.port));
+        config.api_key = Some("sk-local".into());
+        OpencodePlugin.apply(&ctx, &config).unwrap();
+        let registry = ctx.get::<LlmRegistry>().unwrap();
+        let adapter = registry
+            .build(OPENCODE_KIND, &json!({ "model": "deepseek-v4-flash" }))
+            .unwrap();
+        let mut stream = adapter.stream(&LlmRequest::default());
+        while let Some(item) = stream.next().await {
+            let _ = item.unwrap();
+        }
+        server.join().await;
+    })
+    .await
+    .expect("插件级 base_url 未覆盖内置模型端点");
+}

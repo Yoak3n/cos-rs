@@ -245,8 +245,9 @@ impl Validate for OpencodePluginConfig {
     }
 }
 
-/// 解析兜底端点：显式 `base_url` 优先，否则按套餐取默认端点（缺省 `go`）。
-/// 注意：模型目录命中时其 `base_url` 优先于此兜底（三级合并次序）。
+/// 解析端点：显式 `base_url` 优先，否则按套餐取默认端点（缺省 `go`）。
+/// 显式 `base_url` 会覆盖内置模型目录的端点；仅 `config.models` 中逐模型声明的
+/// `base_url` 仍可再覆盖。
 pub fn resolve_base_url(plan: Option<&str>, base_url: Option<&str>) -> String {
     match base_url {
         Some(url) => url.to_string(),
@@ -278,7 +279,7 @@ impl Plugin for OpencodePlugin {
         let registry = ctx
             .get::<LlmRegistry>()
             .map_err(|_| CoreError::ServiceNotFound("llm"))?;
-        // 插件级默认：套餐兜底端点（模型目录命中时被模型级默认覆盖）+ api_key（插件配置）
+        // 插件级默认：套餐端点（显式 base_url 时覆盖内置模型端点）+ api_key（插件配置）
         let resolved = resolve_base_url(config.plan.as_deref(), config.base_url.as_deref());
         let mut defaults = serde_json::json!({
             "base_url": resolved,
@@ -293,8 +294,17 @@ impl Plugin for OpencodePlugin {
         }
         // defaults 与模型目录都支持 ${ENV_VAR} 展开（api_key 等可放环境变量，密钥不进文件）
         expand_env(&mut defaults).map_err(CoreError::Other)?;
-        // 目录次序：内置 < models_endpoint 拉取 < config.models 显式覆盖
+        // 目录次序：内置 < models_endpoint 拉取 < config.models 显式覆盖。
+        // 显式插件级 base_url 必须压过内置目录自带的模型端点；移除内置条目的
+        // base_url 后让插件级默认生效；后续 config.models 仍可逐模型覆盖。
         let mut catalog = catalog_with(BUILTIN_MODELS, Vec::new());
+        if config.base_url.is_some() {
+            for entry in &mut catalog {
+                if let Some(defaults) = entry.defaults.as_object_mut() {
+                    defaults.remove("base_url");
+                }
+            }
+        }
         if let Some(endpoint) = &config.models_endpoint {
             let fetched = cos_llm::fetch_models(
                 endpoint,

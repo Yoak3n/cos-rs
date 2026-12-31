@@ -159,7 +159,8 @@ impl<'de> serde::Deserialize<'de> for DeepseekPluginConfig {
 impl Validate for DeepseekPluginConfig {}
 
 /// 解析端点：显式 `base_url` 优先，否则官方 API 端点。
-/// 注意：模型目录命中时其 `base_url` 优先于此兜底（三级合并次序）。
+/// 显式 `base_url` 会覆盖内置模型目录的端点；仅 `config.models` 中逐模型声明的
+/// `base_url` 仍可再覆盖。
 pub fn resolve_base_url(base_url: Option<&str>) -> String {
     match base_url {
         Some(url) => url.to_string(),
@@ -196,7 +197,15 @@ impl Plugin for DeepseekPlugin {
         }
         // defaults 与模型目录都支持 ${ENV_VAR} 展开（api_key 等可放环境变量，密钥不进文件）
         expand_env(&mut defaults).map_err(CoreError::Other)?;
-        let mut catalog = catalog_with(BUILTIN_MODELS, config.models.clone());
+        let mut catalog = catalog_with(BUILTIN_MODELS, Vec::new());
+        if config.base_url.is_some() {
+            for entry in &mut catalog {
+                if let Some(defaults) = entry.defaults.as_object_mut() {
+                    defaults.remove("base_url");
+                }
+            }
+        }
+        catalog.extend(config.models.clone());
         for entry in &mut catalog {
             expand_env(&mut entry.defaults).map_err(CoreError::Other)?;
         }

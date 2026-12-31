@@ -125,3 +125,34 @@ async fn plugin_api_key_is_used_when_entry_omits_it() {
     }
     server.join().await; // 服务器断言 Authorization 通过即证明
 }
+
+/// 显式插件级 base_url 必须覆盖 DeepSeek 内置模型目录自带的端点。
+#[tokio::test]
+async fn plugin_base_url_overrides_builtin_model_endpoint() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let server = ScriptedChatServer::spawn_with_key(
+            vec![ChatReply::Text("ok".into())],
+            Some("sk-local".into()),
+        )
+        .await;
+        let ctx = Context::root();
+        ctx.provide(LlmRegistry::new(&ctx)).unwrap();
+        let config = DeepseekPluginConfig {
+            base_url: Some(format!("http://127.0.0.1:{}/v1", server.port)),
+            api_key: Some("sk-local".into()),
+            models: vec![],
+        };
+        DeepseekPlugin.apply(&ctx, &config).unwrap();
+        let registry = ctx.get::<LlmRegistry>().unwrap();
+        let adapter = registry
+            .build(DEEPSEEK_KIND, &json!({ "model": "deepseek-v4-flash" }))
+            .unwrap();
+        let mut stream = adapter.stream(&LlmRequest::default());
+        while let Some(item) = stream.next().await {
+            let _ = item.unwrap();
+        }
+        server.join().await;
+    })
+    .await
+    .expect("插件级 base_url 未覆盖内置模型端点");
+}

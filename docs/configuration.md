@@ -80,7 +80,7 @@ base_url）。它是 `--llm-*` 与 `kind: opencode` 可用的前提；llm 配置
 | 配置字段 | 缺省 | 说明 |
 | --- | --- | --- |
 | `plan` | `go` | 套餐兜底端点：`go`（OpenCode Go 订阅制，`https://opencode.ai/zen/go/v1`）/ `zen`（Zen 按量，`https://opencode.ai/zen/v1`）；**模型目录命中时以目录为准** |
-| `base_url` | 套餐端点 | 端点覆盖（优先级低于模型目录条目、高于套餐兜底） |
+| `base_url` | 套餐端点 | 显式设置时覆盖内置模型目录的模型端点（`config.models` 中逐模型 `base_url` 仍可再覆盖）；未设置时按套餐/模型目录默认 |
 | `api_key` | — | **插件级 api_key**：provider 条目可省略（条目仍可覆盖）；支持 `${ENV_VAR}` 展开（如 `${OPENCODE_API_KEY}`，缺失 fail loud），密钥不进文件 |
 | `models` | 内置目录 | 模型目录**追加/覆盖**（同名模型后者生效）：`- { model: <id>, group?/defaults: { base_url, api_style, api_key, streaming, max_tokens, input_content, ... } }`；`group` 为分组标签（如 `go`/`zen` 套餐，llm 条目的 `group:` 选择用） |
 | `models_endpoint` | — | **模型清单拉取端点**（opt-in）：apply 时 GET（如 `https://opencode.ai/zen/go/v1/models`）拉取 Provider 可用模型并入目录（内置 < 拉取 < `config.models`）；网络失败 fail loud |
@@ -126,7 +126,7 @@ fail loud 列出已注册 styles（`cos_llm::register_api_style` 可注册自定
 
 | 配置字段 | 缺省 | 说明 |
 | --- | --- | --- |
-| `base_url` | `https://api.deepseek.com` | 端点覆盖（优先级低于模型目录条目、高于官方兜底） |
+| `base_url` | `https://api.deepseek.com` | 显式设置时覆盖内置模型目录端点（`config.models` 中逐模型 `base_url` 仍可再覆盖）；未设置时使用官方端点 |
 | `api_key` | — | **插件级 api_key**：provider 条目可省略（条目仍可覆盖）；支持 `${ENV_VAR}` 展开（如 `${DEEPSEEK_API_KEY}`，缺失 fail loud），密钥不进文件 |
 | `models` | 内置目录 | 模型目录**追加/覆盖**（同名模型后者生效）：`- { model: <id>, defaults: { base_url, api_style, api_key, streaming, max_tokens, ... } }` |
 
