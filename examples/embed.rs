@@ -89,6 +89,7 @@ async fn main() -> Result<(), cos::AppError> {
     // 1) 零插件装配：不读 cordis.yml、不装载任何插件
     let config = RunConfig {
         config_path: None,
+        config_base_dir: None,
         dump_config: false,
         session_id: "embed-demo".into(),
         prompt: None,

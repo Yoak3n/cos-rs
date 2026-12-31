@@ -21,6 +21,7 @@ fn config_with(session_path: &str) -> RunConfig {
     RunConfig {
         // 库嵌入模式：无配置文件、无 LLM → assemble 不建主 agent，agent 由调用方自建
         config_path: None,
+        config_base_dir: None,
         dump_config: false,
         session_id: SESSION_ID.into(),
         prompt: None,

@@ -12,6 +12,9 @@ use cos_session::SessionEvent;
 pub struct RunConfig {
     /// cordis.yml 路径；`None` = 零插件装配（库嵌入模式，不装载任何插件）。
     pub config_path: Option<String>,
+    /// 插件配置中相对路径的基准目录（`None` = 进程当前工作目录）。
+    /// 宿主嵌入时通常设为应用数据目录；当前由 `plugin-memory` 的 `db_path` 使用。
+    pub config_base_dir: Option<String>,
     /// 只输出装载计划（不启动）。
     pub dump_config: bool,
     /// 会话 id。

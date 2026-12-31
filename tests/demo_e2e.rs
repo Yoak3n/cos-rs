@@ -14,6 +14,7 @@ use cos_test_support::{ChatReply, ScriptedChatServer};
 fn demo_config(base_url: String) -> RunConfig {
     RunConfig {
         config_path: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/demo.yml").to_string()),
+        config_base_dir: None,
         dump_config: false,
         session_id: "demo-e2e".into(),
         prompt: Some("帮我记一条演示 todo".into()),

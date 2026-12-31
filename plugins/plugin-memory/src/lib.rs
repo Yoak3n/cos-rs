@@ -4,6 +4,7 @@
 //! - 读（`agent/request`）：上下文滚动压缩（超阈值 → 摘要 + 尾部窗口，M3）+ Mode A 主动
 //!   recall + Mode B 最近聊过 + 关系卡常驻注入 system；
 //! - 会话末（`agent/status` → Idle）：digest 慢路径（统计 + 转录 → 卡三段注记，M3）。
+//! - 路径：相对 `db_path` 经宿主提供的 `ConfigBaseDir` 解析（未提供时按进程 cwd）。
 //!
 //! 接缝纪律：只依赖 Definition crate（cos-memory / cos-tools / cos-core / cos-session /
 //! cos-agent / cos-llm），不依赖 Provider 或 cos-agent-loop。
@@ -17,6 +18,7 @@ use cos_agent::{
 };
 use cos_core::{Context, CoreError, CoreResult, EffectHandle, Plugin, Validate};
 use cos_llm::{LlmRegistry, LlmRequest, Message};
+use cos_loader::ConfigBaseDir;
 use cos_memory::{
     MemoryHit, MemoryStore, demote_topic, inventory_topics, now_ms, peek_memories, remember_fact,
     turn_pair_from_text,
@@ -665,7 +667,12 @@ impl Plugin for MemoryPlugin {
                 return Ok(());
             }
         };
-        let store = MemoryStore::open(&config.db_path, adapter)
+        let db_path = match ctx.get::<ConfigBaseDir>() {
+            Ok(base) => base.resolve(&config.db_path),
+            Err(_) => std::path::PathBuf::from(&config.db_path),
+        };
+        let db_path = db_path.to_string_lossy().into_owned();
+        let store = MemoryStore::open(&db_path, adapter)
             .map_err(|error| CoreError::Other(error.to_string()))?;
         ctx.provide(store)?;
         let registry = ctx

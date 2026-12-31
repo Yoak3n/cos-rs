@@ -459,3 +459,15 @@ cos-core 公开 API 一律返回 `CoreError`（thiserror）；插件内部实现
 - **精简快照（纯读）**：关系卡 profile → 已确认偏好（按有效权重/时间排序，最多 limit 条）→ 按 query 的相关普通话题（peek_filtered，最多 limit 条）；每条含 topic_id/kind/text/source_ids。默认预算由调用方传，按 Unicode 字符计数整条裁剪，绝不截半个条目；无内容返回空列表。关系卡 `agent_model`/`relationship` 不进入前台精简视图。
 - **显式删除边界**：按稳定 topic_id（v1 单用户范围）删除 topic、其 events/promises/self_history/topic_sources，清空 `summary:*` 摘要缓存，按 topic 名称/别名/状态/事件语句从关系卡字段中剔除派生文本，并抹除不再关联其他主题的已处理 ingest_events 内容（保留 event_id 墓碑阻止旧事件重放）。不承诺 SQLite WAL/备份/文件系统层面的物理擦除；`demote` 与自然衰减仍是不同语义。
 - **验证**：新增 `crates/cos-memory/tests/p2_foreground.rs` 11 项（无 Agent/无 LLM 保存偏好并重开可读、重复 event 仅一次强化、并发重复只一次、纠正覆盖、删除清理与重放、Unicode 预算整条裁剪、单边转录提取、恶意屏幕/模型来源拒绝、LLM 失败 pending 重试、卡片派生清理、自然衰减与显式 forget 区分）。`cargo fmt --all -- --check`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全通过。
+
+## 配置相对路径基准（RunConfig.config_base_dir）
+
+- **显式基准**：`RunConfig` 新增 `config_base_dir`；`cos::assemble` 在装载插件前把
+  它注册为 `cos-loader` 的 `ConfigBaseDir` 服务。`plugin-memory` 打开 `db_path` 时，
+  相对路径经该服务拼接基准目录（绝对路径原样）；未提供服务的既有嵌入方/CLI 仍按
+  进程 cwd 解析，保持兼容。
+- **动机**：桌面端要求记忆库随 `--data-dir` 持久化。GUI 默认 `db_path: memory.db`
+  是相对路径；不同启动目录会指向不同数据库。宿主将 `--data-dir` 绝对化后传入
+  `config_base_dir`，则同一数据目录/配置总是打开同一数据库。
+- **验证**：`ConfigBaseDir::resolve` 单测；`plugin-memory` 测试验证相对路径落入基准
+  目录；`cos` 集成测试验证 `config_base_dir` 与配置目录分离时 DB 仍落在基准目录。

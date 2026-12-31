@@ -180,6 +180,7 @@ async fn main() {
 
     let config = RunConfig {
         config_path: Some(args.config_path),
+        config_base_dir: None,
         dump_config: args.dump_config,
         session_id: args.session_id,
         prompt: args.prompt,

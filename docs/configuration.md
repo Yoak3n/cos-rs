@@ -241,7 +241,7 @@ providers:
 
 | 配置字段 | 缺省 | 说明 |
 | --- | --- | --- |
-| `db_path` | `memory.db` | SQLite 路径 |
+| `db_path` | `memory.db` | SQLite 路径；相对路径按宿主提供的配置基准目录解析，未提供时按进程当前目录 |
 | `llm` | `"default"` | 使用的提供商/链 id（LLM 统一管理） |
 | `max_context_chars` | `6000` | 上下文压缩阈值（模型可见消息总字符数） |
 | `keep_tail` | `6` | 压缩时保留的尾部消息条数 |
@@ -255,6 +255,10 @@ providers:
 ```
 
 > 记忆插件解析不到 LLM 时**软降级**（记忆禁用 + stderr 提示，会话照常）。
+>
+> 库嵌入宿主可通过 `RunConfig.config_base_dir` 指定相对路径基准（如应用数据目录）；
+> `cos::assemble` 会将其注册为 `ConfigBaseDir` 服务，`plugin-memory` 用它解析相对
+> `db_path`。绝对路径不受影响。跨启动目录保持同一记忆库时应在宿主侧设置该字段。
 
 ### B 形态（dlopen）条目
 

@@ -21,6 +21,7 @@ fn build_test_driver(_config: &serde_json::Value) -> Result<Arc<dyn AgentFactory
 fn base_config(config_path: Option<String>) -> RunConfig {
     RunConfig {
         config_path,
+        config_base_dir: None,
         dump_config: false,
         session_id: "assemble-test".into(),
         prompt: None,
@@ -31,6 +32,36 @@ fn base_config(config_path: Option<String>) -> RunConfig {
         agent_driver: None,
         patch_files: Vec::new(),
     }
+}
+
+#[cfg(feature = "plugin-memory")]
+#[tokio::test]
+async fn config_base_dir_anchors_relative_memory_db() {
+    let root = std::env::temp_dir().join(format!("cos-base-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let config_dir = root.join("config");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let config_path = config_dir.join("cordis.yml");
+    std::fs::write(
+        &config_path,
+        "- name: opencode-provider\n  config:\n    api_key: k\n- name: llm\n  config:\n    providers:\n      - { id: m1, plugin: opencode-provider, config: { base_url: \"http://127.0.0.1:1/v1\", model: \"deepseek-v4-flash\" } }\n    chains:\n      - { id: main, providers: [m1] }\n- name: memory\n  config:\n    db_path: relative-memory.db\n    llm: main\n",
+    )
+    .unwrap();
+    let mut config = base_config(Some(config_path.to_string_lossy().into_owned()));
+    config.config_base_dir = Some(data_dir.to_string_lossy().into_owned());
+    let assembled = assemble(&config).await.unwrap();
+    assert!(
+        data_dir.join("relative-memory.db").exists(),
+        "相对 db_path 应落在 config_base_dir"
+    );
+    assert!(
+        !config_dir.join("relative-memory.db").exists(),
+        "相对 db_path 不应落在配置文件目录"
+    );
+    drop(assembled);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// opencode provider 条目（plugin 引用方式：引用 opencode-provider 插件，模型选自其目录；

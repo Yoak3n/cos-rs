@@ -26,6 +26,7 @@ pub use cos_llm::{
     ChunkDelta, InputContent, LlmAdapter, LlmError, LlmRegistry, LlmRequest, LlmStream, Message,
     StreamChunk, ToolResultMessage, UserMessage,
 };
+pub use cos_loader::ConfigBaseDir;
 pub use cos_loader::{LoadError, LoadedApp, Profile};
 #[cfg(feature = "memory")]
 pub use cos_memory::MemoryStore;
@@ -124,6 +125,9 @@ pub async fn assemble(config: &RunConfig) -> Result<Assembled, AppError> {
     root.provide(cos_rpc::RpcProviderRegistry::new())?;
     // JSON 桥（P9）：B 形态插件经 get_service/service_call 调用宿主服务
     root.provide(BridgeRegistry::new(&root))?;
+    if let Some(base_dir) = &config.config_base_dir {
+        root.provide(ConfigBaseDir::new(base_dir.clone()))?;
+    }
     root.get::<PromptSections>()
         .expect("刚装配")
         .append(PromptSection::new(

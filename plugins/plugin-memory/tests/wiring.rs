@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cos_core::{Context, Plugin};
 use cos_llm::LlmRegistry;
+use cos_loader::ConfigBaseDir;
 use cos_memory::MemoryStore;
 use cos_test_support::MockAdapter;
 use cos_tools::{ToolRegistry, ToolRun};
@@ -79,4 +80,39 @@ async fn apply_wires_memory_service_and_four_tools() {
 
     drop(ctx);
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn relative_db_path_is_resolved_against_config_base_dir() {
+    let base = std::env::temp_dir().join(format!("plugin-memory-base-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ctx = Context::root();
+    ctx.provide(ConfigBaseDir::new(&base)).unwrap();
+    ctx.provide(LlmRegistry::new(&ctx)).unwrap();
+    ctx.get::<LlmRegistry>()
+        .unwrap()
+        .register("default", Arc::new(MockAdapter::new("memory-mock", vec![])))
+        .unwrap();
+    ctx.provide(ToolRegistry::new(&ctx)).unwrap();
+
+    MemoryPlugin
+        .apply(
+            &ctx,
+            &MemoryConfig {
+                db_path: "nested/memory.db".into(),
+                llm: None,
+                max_context_chars: 6000,
+                keep_tail: 6,
+                digest_every: 8,
+            },
+        )
+        .unwrap();
+
+    assert!(
+        base.join("nested/memory.db").exists(),
+        "相对 db_path 应落在配置基准目录: {}",
+        base.display()
+    );
+    drop(ctx);
+    let _ = std::fs::remove_dir_all(&base);
 }

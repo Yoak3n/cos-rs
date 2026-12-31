@@ -13,12 +13,14 @@
 
 #![warn(missing_docs)]
 
+mod base_dir;
 mod compose;
 mod dlopen;
 mod error;
 mod profile;
 mod registry;
 
+pub use base_dir::ConfigBaseDir;
 pub use compose::{LoadedApp, LoadedPlugin, PlannedEntry, dump_plan, load, plan};
 pub use dlopen::DlopenPlugin;
 pub use error::LoadError;
