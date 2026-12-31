@@ -42,6 +42,9 @@ pub fn build_anthropic(config: &serde_json::Value) -> Result<Arc<dyn LlmAdapter>
         /// 可输入内容标注（缺省 text）。
         #[serde(default)]
         input_content: Vec<InputContent>,
+        /// 额外请求头（键值映射；按键名排序后发送）。
+        #[serde(default)]
+        extra_headers: std::collections::HashMap<String, String>,
     }
     fn default_streaming() -> bool {
         // 网关流式不稳定时非流式最稳（同 openai 风格缺省）
@@ -61,6 +64,8 @@ pub fn build_anthropic(config: &serde_json::Value) -> Result<Arc<dyn LlmAdapter>
     } else {
         config.input_content
     };
+    let mut extra_headers: Vec<(String, String)> = config.extra_headers.into_iter().collect();
+    extra_headers.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Arc::new(AnthropicAdapter::new(AnthropicConfig {
         base_url: config.base_url,
         api_key: config.api_key,
@@ -68,6 +73,7 @@ pub fn build_anthropic(config: &serde_json::Value) -> Result<Arc<dyn LlmAdapter>
         streaming: config.streaming,
         max_tokens: config.max_tokens,
         input_content,
+        extra_headers,
     })))
 }
 
@@ -86,6 +92,8 @@ pub struct AnthropicConfig {
     pub max_tokens: Option<u32>,
     /// 可输入内容标注（`input_content()` 依据）。
     pub input_content: Vec<InputContent>,
+    /// 额外请求头（按键默认排序后发送，用于网关会话标识等）。
+    pub extra_headers: Vec<(String, String)>,
 }
 
 /// Anthropic 风格适配器（流式优先、可重试失败自动非流式兜底）。
@@ -282,10 +290,15 @@ impl AnthropicAdapter {
         streaming: bool,
     ) -> Result<reqwest::Request, LlmError> {
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
-        self.client
+        let mut builder = self
+            .client
             .post(&url)
             .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-version", "2023-06-01");
+        for (name, value) in &self.config.extra_headers {
+            builder = builder.header(name, value);
+        }
+        builder
             .json(&self.body(request, streaming))
             .build()
             .map_err(|error| {

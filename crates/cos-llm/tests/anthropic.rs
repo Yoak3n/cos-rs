@@ -17,6 +17,7 @@ fn adapter(port: u16) -> cos_llm::AnthropicAdapter {
         streaming: true,
         max_tokens: Some(2048),
         input_content: vec![InputContent::Text],
+        extra_headers: Vec::new(),
     })
 }
 
@@ -28,6 +29,7 @@ fn single_adapter(port: u16) -> cos_llm::AnthropicAdapter {
         streaming: false,
         max_tokens: Some(2048),
         input_content: vec![InputContent::Text],
+        extra_headers: vec![("x-opencode-session".into(), "cos-test".into())],
     })
 }
 
@@ -79,6 +81,12 @@ async fn request_uses_messages_path_and_anthropic_body() {
                 "{request}"
             );
             assert!(request.contains("anthropic-version"), "{request}");
+            assert!(
+                request
+                    .to_lowercase()
+                    .contains("x-opencode-session: cos-test"),
+                "{request}"
+            );
             let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
             let body: serde_json::Value = serde_json::from_str(body).unwrap();
             assert_eq!(body["model"], "minimax-m3");

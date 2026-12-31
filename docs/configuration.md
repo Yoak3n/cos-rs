@@ -98,6 +98,10 @@ base_url）。它是 `--llm-*` 与 `kind: opencode` 可用的前提；llm 配置
 `api_style` 是**按模型声明**的（同一 kind 内不同模型可各用不同风格）；未知风格 →
 fail loud 列出已注册 styles（`cos_llm::register_api_style` 可注册自定义风格）。
 
+> 插件级默认还会注入 `extra_headers.x-opencode-session = "cos-<pid>"`，用于满足
+> OpenCode Go/Zen 网关对会话标识的要求；openai / anthropic / responses 三种风格的
+> 适配器都会把 `extra_headers` 逐条写入请求。条目 `config.extra_headers` 可覆盖。
+
 ```yaml
 - name: opencode-provider
   config:
@@ -211,6 +215,7 @@ providers:
 | `streaming` | `false` | 网关流式不稳定时建议 false（非流式，失败自动兜底） |
 | `max_tokens` | `4096` | 输出预算（推理模型建议给足，否则正文可能被裁空） |
 | `input_content` | `[text]` | 能力标注；视觉模型声明 `[text, image]` |
+| `extra_headers` | — | 额外请求头（键值映射）；三种 api style 都生效，opencode 插件默认注入 `x-opencode-session` |
 
 ```yaml
 - name: opencode-provider

@@ -21,6 +21,8 @@
 //! - `config.models` 可**追加/覆盖**目录条目（同名模型后者生效）——新模型或私有网关
 //!   无需改代码；每个模型可独立指定端点与 api 风格（`api_style` 字段已预留，
 //!   当前适配器实现 `openai` 风格，其余风格待适配器扩展）。
+//! - 插件级默认注入 `extra_headers.x-opencode-session = "cos-<pid>"`（OpenCode Go
+//!   网关要求）；openai / anthropic / responses 适配器都会发送 `extra_headers`。
 //!
 //! 依赖纪律（PLAN.md §2 的例外）：普通插件不得依赖具体 Provider crate；本插件的职责
 //! 就是把 opencode Provider 接进运行时，因此开启 `cos-llm` 的 **`openai` feature**
@@ -278,7 +280,14 @@ impl Plugin for OpencodePlugin {
             .map_err(|_| CoreError::ServiceNotFound("llm"))?;
         // 插件级默认：套餐兜底端点（模型目录命中时被模型级默认覆盖）+ api_key（插件配置）
         let resolved = resolve_base_url(config.plan.as_deref(), config.base_url.as_deref());
-        let mut defaults = serde_json::json!({ "base_url": resolved });
+        let mut defaults = serde_json::json!({
+            "base_url": resolved,
+            // OpenCode Go/Zen 网关要求请求携带会话标识；按进程生成稳定值，
+            // 同一会话内所有请求复用（模型级/条目 config 的 extra_headers 可覆盖）。
+            "extra_headers": {
+                "x-opencode-session": format!("cos-{}", std::process::id()),
+            },
+        });
         if let Some(api_key) = &config.api_key {
             defaults["api_key"] = serde_json::Value::String(api_key.clone());
         }

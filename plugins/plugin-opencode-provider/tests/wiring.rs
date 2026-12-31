@@ -215,3 +215,46 @@ fn models_endpoint_fetches_and_merges_catalog() {
             .is_ok()
     );
 }
+
+/// OpenCode Go 网关要求 x-opencode-session；插件默认注入的会话头必须到达请求。
+#[tokio::test]
+async fn default_session_header_reaches_provider_request() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected = format!("x-opencode-session: cos-{}", std::process::id());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = std::io::Read::read(&mut socket, &mut buf);
+        let request = String::from_utf8_lossy(&buf).to_lowercase();
+        assert!(request.contains("post /v1/chat/completions"), "{request}");
+        assert!(request.contains(&expected.to_lowercase()), "{request}");
+        let body = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = std::io::Write::write_all(&mut socket, response.as_bytes());
+    });
+    let ctx = Context::root();
+    ctx.provide(LlmRegistry::new(&ctx)).unwrap();
+    let mut config = config(Some("go"));
+    config.api_key = Some("k".into());
+    OpencodePlugin.apply(&ctx, &config).unwrap();
+    let registry = ctx.get::<LlmRegistry>().unwrap();
+    let adapter = registry
+        .build(
+            OPENCODE_KIND,
+            &json!({
+                "model": "deepseek-v4-flash",
+                "base_url": format!("http://{addr}/v1"),
+            }),
+        )
+        .unwrap();
+    let mut stream = adapter.stream(&LlmRequest::default());
+    while let Some(item) = stream.next().await {
+        let _ = item.unwrap();
+    }
+    server.join().unwrap();
+}
