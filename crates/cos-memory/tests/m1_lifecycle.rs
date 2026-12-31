@@ -327,9 +327,12 @@ async fn tools_remember_recall_inventory_demote() {
     let demoted = demote_topic(&store, "咖啡偏好", Some("测试减弱")).unwrap();
     assert_eq!(demoted.as_deref(), Some(topic_id.as_str()));
     let topic = store.topics().unwrap().into_iter().next().unwrap();
+    // recall 与 demote 各自取 now_ms()：两次调用间隔内会自然衰减，因此不能按 1e-9 比较。
+    // 容差 1e-4 约可容纳 10 分钟的时间差（episodic 衰减 0.05/天）。
     assert!(
-        (topic.weight - 0.3).abs() < 1e-9,
-        "demote 权重应压到 0.3 倍"
+        (topic.weight - 0.3).abs() < 1e-4,
+        "demote 权重应压到约 0.3 倍，实际为 {}",
+        topic.weight
     );
 
     assert_eq!(demote_topic(&store, "不存在的话题", None).unwrap(), None);
