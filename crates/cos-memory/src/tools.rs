@@ -12,6 +12,7 @@ pub async fn remember_fact(
     content: &str,
     topic: Option<&str>,
 ) -> Result<String> {
+    let _write = store.begin_write().await;
     let ts = now_ms();
     let topic_text = topic.unwrap_or(content);
     match store.resolve_topic(topic_text).await? {

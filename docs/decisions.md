@@ -449,3 +449,13 @@ cos-core 公开 API 一律返回 `CoreError`（thiserror）；插件内部实现
 - **主题 id**：同一毫秒内连续新建主题会撞 `topic_id`（`now_ms` 精度），在 id 中加入进程内原子序号保证唯一（不透明格式不变）。
 - **验证**：新增 `crates/cos-memory/tests/p1_decay.rs` 9 项（一次 vs 每日结算、90 天清理一致、同刻重复结算、纯读 100 次不变、阈值过滤、时间回拨、阈值边界、衰减后激活/减弱/合并、旧库迁移与幂等、迁移失败回滚重试、recall 兼容）；`plugin-memory/tests/agent_wiring` 增加自动注入不激活断言。`cargo fmt --check`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全通过。
 
+## 桌面助理 P2——前台记忆通道（cos-rs，feature `memory` 内）
+
+- **schema v2**：`topics.kind`（`topic` / `preference`）；新增 `ingest_events`（event_id 主键、来源元数据、state=pending/processed、attempts、last_error）与 `topic_sources`（topic_id ↔ event_id 追溯/清理）。`user_version` 升至 2，v0/v1 旧库在同一事务迁移中补列/补表，失败回滚。
+- **前台 API 留在 cos-memory，经 cos 的 `memory` 可选 feature 暴露**：`MemoryStore::ingest_evidence(Evidence)`、`snapshot(query, limit, max_chars)`、`forget(topic_id)`；类型 `Evidence`、`EvidenceSource`、`IngestOutcome`、`SnapshotEntry`、`SnapshotKind`、`ForgetOutcome` 由 cos-memory 导出，cos 根库 `cos::memory` 再导出（不引入序列化信封）。`assistant-runtime` 的包装/服务缺失/忙/内部错误分类在 P3 实现。
+- **证据来源隔离**：`EvidenceSource` 区分 UserExplicit / ReliableTranscript / ModelInference / BackgroundDerived；只有前两类可写入，后两类返回 `MemoryError::Invalid`（模型推断、屏幕文本、后台派生不得作为新证据）。
+- **显式偏好专用写入路径**：UserExplicit 不调用 LLM 提取，直接把用户原文作为 state/statement（不伪造原话/不篡改）；指定 `topic_id` 可创建/纠正既有主题，纠正时更新 canonical_name 并清空旧别名；新证据只强化一次（activation+1、有效权重×1.1 封顶 1.0），重复 event_id 返回 Duplicate 且不重复强化。
+- **pending 与原子提交**：写管线用 `tokio::sync::Mutex` 串行化（不持数据库锁等模型）；先事务落 pending 行，LLM 提取/仲裁/合并全在连接锁外，最后在单个事务里应用关系卡与所有主题变更 + 标记 processed；失败保留 pending 并记录 last_error，重试同一 event_id 只能成功一次。ReliableTranscript 走现有提取器（支持单边用户输入，assistant 为空），提取结果可由后台/前台复用；卡合并仍在提交事务内。
+- **精简快照（纯读）**：关系卡 profile → 已确认偏好（按有效权重/时间排序，最多 limit 条）→ 按 query 的相关普通话题（peek_filtered，最多 limit 条）；每条含 topic_id/kind/text/source_ids。默认预算由调用方传，按 Unicode 字符计数整条裁剪，绝不截半个条目；无内容返回空列表。关系卡 `agent_model`/`relationship` 不进入前台精简视图。
+- **显式删除边界**：按稳定 topic_id（v1 单用户范围）删除 topic、其 events/promises/self_history/topic_sources，清空 `summary:*` 摘要缓存，按 topic 名称/别名/状态/事件语句从关系卡字段中剔除派生文本，并抹除不再关联其他主题的已处理 ingest_events 内容（保留 event_id 墓碑阻止旧事件重放）。不承诺 SQLite WAL/备份/文件系统层面的物理擦除；`demote` 与自然衰减仍是不同语义。
+- **验证**：新增 `crates/cos-memory/tests/p2_foreground.rs` 11 项（无 Agent/无 LLM 保存偏好并重开可读、重复 event 仅一次强化、并发重复只一次、纠正覆盖、删除清理与重放、Unicode 预算整条裁剪、单边转录提取、恶意屏幕/模型来源拒绝、LLM 失败 pending 重试、卡片派生清理、自然衰减与显式 forget 区分）。`cargo fmt --all -- --check`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全通过。

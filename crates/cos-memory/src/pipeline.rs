@@ -41,6 +41,7 @@ pub struct ApplyOutcome {
 impl MemoryStore {
     /// 写路径：每轮一次（卡 diff 先行 → 逐事实消解/合并 → 事件入账 → 衰减批处理）。
     pub async fn apply_turn(&self, turn: &TurnPair, ts: i64) -> Result<ApplyOutcome> {
+        let _write = self.begin_write().await;
         // 1. 提取（LLM）
         let card = self.card()?;
         let extraction = extract::extract(self.llm(), &card, turn).await?;
@@ -154,6 +155,7 @@ impl MemoryStore {
     /// 慢路径与快提取是**不同机制**：输入是统计（地面真值）+ 转录，输出只进关系卡，
     /// 高门槛保守（不确定不写）。转录超长时只取头部（确定性截断，非 LLM 压缩）。
     pub async fn digest(&self, transcript: &str, ts: i64) -> Result<()> {
+        let _write = self.begin_write().await;
         let card = self.card()?;
         let stats = self.conversation_stats()?;
         let head = truncate_chars(transcript, DIGEST_TRANSCRIPT_CAP);

@@ -63,6 +63,34 @@ pub enum FactKind {
     Relation,
 }
 
+/// 主题类别：普通话题，或用户明确确认的偏好（专用写入路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicKind {
+    /// 普通记忆话题。
+    Topic,
+    /// 已确认偏好（用户明确指定/确认）。
+    Preference,
+}
+
+impl TopicKind {
+    /// 解析存储值。
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "topic" => Ok(Self::Topic),
+            "preference" => Ok(Self::Preference),
+            other => Err(MemoryError::Invalid(format!("未知 topic kind: {other}"))),
+        }
+    }
+
+    /// 存储值。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Topic => "topic",
+            Self::Preference => "preference",
+        }
+    }
+}
+
 impl FactKind {
     /// 解析提取器输出。
     pub fn parse(value: &str) -> Result<Self> {
@@ -117,6 +145,8 @@ pub struct Topic {
     pub n_times: i64,
     /// 分层。
     pub tier: Tier,
+    /// 主题类别（普通话题 / 已确认偏好）。
+    pub kind: TopicKind,
     /// 当前权重（遗忘曲线）。
     pub weight: f64,
     /// 权重锚点时间（epoch 毫秒）：`weight` 在该时刻结算，之后按 tier 速率衰减。
@@ -155,10 +185,12 @@ impl Service for MemoryStore {
 pub struct MemoryStore {
     conn: Mutex<Connection>,
     llm: Arc<dyn LlmAdapter>,
+    /// 串行化所有写管线（不持有数据库锁等待模型）。
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 /// 当前 schema 版本（SQLite `PRAGMA user_version`）。
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// 最新 schema（新库直接建；旧库迁移后补表/索引）。
 const SCHEMA: &str = "
@@ -179,6 +211,7 @@ CREATE TABLE IF NOT EXISTS topics (
   last_discussed_at  INTEGER NOT NULL,
   n_times            INTEGER NOT NULL DEFAULT 1,
   tier               TEXT NOT NULL DEFAULT 'episodic',
+  kind               TEXT NOT NULL DEFAULT 'topic',
   weight             REAL NOT NULL DEFAULT 1.0,
   weight_updated_at_ms INTEGER NOT NULL DEFAULT 0,
   activation_count   INTEGER NOT NULL DEFAULT 0,
@@ -212,6 +245,26 @@ CREATE TABLE IF NOT EXISTS session_state (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ingest_events (
+  event_id       TEXT PRIMARY KEY,
+  source_session TEXT NOT NULL,
+  source_turn    INTEGER NOT NULL,
+  source         TEXT NOT NULL,
+  observed_at_ms INTEGER NOT NULL,
+  content        TEXT NOT NULL,
+  topic_id       TEXT,
+  state          TEXT NOT NULL DEFAULT 'pending',
+  attempts       INTEGER NOT NULL DEFAULT 1,
+  last_error     TEXT,
+  created_at_ms  INTEGER NOT NULL,
+  updated_at_ms  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS topic_sources (
+  topic_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  PRIMARY KEY (topic_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_sources_event ON topic_sources(event_id);
 CREATE INDEX IF NOT EXISTS idx_topics_last ON topics(last_discussed_at);
 CREATE INDEX IF NOT EXISTS idx_events_topic ON events(topic_id);
 ";
@@ -225,9 +278,19 @@ pub fn now_ms() -> i64 {
 }
 
 /// 从锚点时刻 `anchor_ms` 衰减到 `ts` 的有效权重（`ts < anchor_ms` 时不衰减）。
-fn decayed_weight(weight: f64, tier: Tier, anchor_ms: i64, ts: i64) -> f64 {
+pub(crate) fn decayed_weight(weight: f64, tier: Tier, anchor_ms: i64, ts: i64) -> f64 {
     let elapsed_days = ts.saturating_sub(anchor_ms).max(0) as f64 / 86_400_000.0;
     weight * (-tier.decay_rate() * elapsed_days).exp()
+}
+
+/// 表是否存在（迁移用）。
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
 }
 
 /// 列是否存在（迁移用）。
@@ -256,22 +319,28 @@ fn migrate(conn: &mut Connection, migrated_at: i64) -> Result<()> {
         )));
     }
     if version < SCHEMA_VERSION {
-        let has_topics: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'topics')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_topics && !has_column(&tx, "topics", "weight_updated_at_ms")? {
-            tx.execute_batch(
-                "ALTER TABLE topics ADD COLUMN weight_updated_at_ms INTEGER NOT NULL DEFAULT 0;",
-            )?;
+        if version < 1 {
+            let has_topics = table_exists(&tx, "topics")?;
+            if has_topics && !has_column(&tx, "topics", "weight_updated_at_ms")? {
+                tx.execute_batch(
+                    "ALTER TABLE topics ADD COLUMN weight_updated_at_ms INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if has_topics {
+                tx.execute(
+                    "UPDATE topics SET weight_updated_at_ms = MAX(?1, last_discussed_at)
+                     WHERE weight_updated_at_ms = 0",
+                    [migrated_at],
+                )?;
+            }
         }
-        if has_topics {
-            tx.execute(
-                "UPDATE topics SET weight_updated_at_ms = MAX(?1, last_discussed_at)
-                 WHERE weight_updated_at_ms = 0",
-                [migrated_at],
-            )?;
+        if version < 2 {
+            let has_topics = table_exists(&tx, "topics")?;
+            if has_topics && !has_column(&tx, "topics", "kind")? {
+                tx.execute_batch(
+                    "ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT 'topic';",
+                )?;
+            }
         }
         tx.execute_batch(SCHEMA)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -281,7 +350,7 @@ fn migrate(conn: &mut Connection, migrated_at: i64) -> Result<()> {
 }
 
 /// 新主题 id（不透明、稳定）。
-fn new_topic_id() -> String {
+pub(crate) fn new_topic_id() -> String {
     // 同一毫秒内连续新建多个主题也必须唯一（进程内单调序号）。
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -302,6 +371,7 @@ impl MemoryStore {
         let store = Self {
             conn: Mutex::new(conn),
             llm,
+            write_lock: tokio::sync::Mutex::new(()),
         };
         store.apply_decay(now)?;
         Ok(store)
@@ -312,13 +382,40 @@ impl MemoryStore {
         &self.llm
     }
 
+    /// 获取写管线串行锁（不持有数据库连接锁；LLM 调用在锁外/无连接锁下进行）。
+    pub(crate) async fn begin_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
+    }
+
+    /// 某主题的来源事件 ID（前台证据 ingest 的去重/追溯元数据）。
+    pub(crate) fn source_ids(&self, topic_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn
+            .prepare("SELECT event_id FROM topic_sources WHERE topic_id = ?1 ORDER BY event_id")?;
+        let rows = statement.query_map([topic_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// 在单个数据库事务中执行同步闭包（禁止在闭包内 await 模型）。
+    pub(crate) fn with_tx<T>(
+        &self,
+        body: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = body(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// 全部主题（按最近讨论倒序）。
     pub fn topics(&self) -> Result<Vec<Topic>> {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
             "SELECT topic_id, canonical_name, aliases, state_summary, created_at,
                     last_discussed_at, n_times, tier, weight, activation_count, uncertain,
-                    weight_updated_at_ms
+                    weight_updated_at_ms, kind
              FROM topics ORDER BY last_discussed_at DESC",
         )?;
         let rows = statement.query_map([], row_to_topic)?;
@@ -332,7 +429,7 @@ impl MemoryStore {
         let mut statement = conn.prepare(
             "SELECT topic_id, canonical_name, aliases, state_summary, created_at,
                     last_discussed_at, n_times, tier, weight, activation_count, uncertain,
-                    weight_updated_at_ms
+                    weight_updated_at_ms, kind
              FROM topics WHERE topic_id = ?1",
         )?;
         let mut rows = statement.query_map([topic_id], row_to_topic)?;
@@ -717,6 +814,16 @@ fn row_to_topic(row: &rusqlite::Row<'_>) -> rusqlite::Result<Topic> {
         weight_updated_at_ms: row.get(11)?,
         activation_count: row.get(9)?,
         uncertain: row.get::<_, i64>(10)? != 0,
+        kind: {
+            let value = row.get::<_, String>(12)?;
+            TopicKind::parse(&value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    12,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?
+        },
     })
 }
 

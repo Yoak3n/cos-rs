@@ -259,7 +259,7 @@ fn legacy_database_migrates_anchor_once_and_keeps_weight() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     drop(conn);
 
     let store = store_at(&path);

@@ -1,7 +1,7 @@
 //! 读路径（recall）：Mode A 话题检索（词法 + 激活 + 近因）与 Mode B 时间检索。
 
 use crate::error::Result;
-use crate::store::{MemoryStore, Tier, Topic, bigram_similarity};
+use crate::store::{MemoryStore, Tier, Topic, TopicKind, bigram_similarity};
 
 /// 召回命中（结构化返回：topic/state/when/n_times/confidence）。
 #[derive(Debug, Clone, PartialEq)]
@@ -77,8 +77,22 @@ impl MemoryStore {
     /// 纯读检索（不结算、不激活、不改任何行）：前台排序在相关性基础上乘有效权重，
     /// 并过滤已低于遗忘阈值、尚未被维护任务清理的话题。无命中保留诚实出口。
     pub fn peek_at(&self, query: &str, limit: usize, ts: i64) -> Result<RecallOutcome> {
+        self.peek_filtered(query, limit, ts, None)
+    }
+
+    /// 纯读检索（可限定主题类别；snapshot 用于只取普通话题）。
+    pub(crate) fn peek_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        ts: i64,
+        kind: Option<TopicKind>,
+    ) -> Result<RecallOutcome> {
         let mut scored: Vec<(MemoryHit, f64)> = Vec::new();
         for topic in self.topics()? {
+            if kind.is_some_and(|kind| topic.kind != kind) {
+                continue;
+            }
             if let Some(pair) = score_topic(&topic, query, ts, true) {
                 scored.push(pair);
             }
