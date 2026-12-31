@@ -80,7 +80,7 @@ patch 定位不到目标（错误列出可用条目 id）、名称不匹配、in
 
 | 配置字段 | 缺省 | 说明 |
 | --- | --- | --- |
-| `plan` | `go` | 套餐兜底：`go`（OpenCode Go 订阅制，OpenAI 风格 `https://opencode.ai/inference/go/openai/v1`；Anthropic 风格见模型目录）/ `zen`（Zen 按量，`https://opencode.ai/zen/v1`）；**模型目录命中时以目录为准** |
+| `plan` | `go` | 套餐兜底：`go`（OpenCode Go 订阅制，OpenAI 风格 `https://opencode.ai/inference/go/openai/v1`；Anthropic 风格见模型目录）/ `zen`（Zen/按量，`https://opencode.ai/inference/openai/v1`）；**模型目录命中时以目录为准** |
 | `base_url` | 套餐端点 | 显式设置时覆盖内置模型目录的模型端点（`config.models` 中逐模型 `base_url` 仍可再覆盖）；未设置时按套餐/模型目录默认 |
 | `api_key` | — | **插件级 api_key**：provider 条目可省略（条目仍可覆盖）；支持 `${ENV_VAR}` 展开（如 `${OPENCODE_API_KEY}`，缺失 fail loud），密钥不进文件 |
 | `models` | 内置目录 | 模型目录**追加/覆盖**（同名模型后者生效）：`- { model: <id>, group?/defaults: { base_url, api_style, api_key, streaming, max_tokens, input_content, ... } }`；`group` 为分组标签（如 `go`/`zen` 套餐，llm 条目的 `group:` 选择用） |
@@ -94,7 +94,7 @@ patch 定位不到目标（错误列出可用条目 id）、名称不匹配、in
 | `glm-5.3` / `kimi-k3` / `deepseek-v4.1-flash` / `hy4` 等 | go | openai | `/chat/completions` |
 | `claude-haiku-5-5` / `minimax-m3` / `qwen3.8-max` 等 | go | anthropic | `/messages` |
 | `grok-4.7` / `gpt-5.6-luna` | go | responses | `/responses` |
-| `deepseek-v4-flash-free` | zen | openai | `/chat/completions` |
+| `deepseek-v4.1-flash-free` | zen | openai | `/chat/completions` |
 
 `api_style` 是**按模型声明**的（同一 kind 内不同模型可各用不同风格）；未知风格 →
 fail loud 列出已注册 styles（`cos_llm::register_api_style` 可注册自定义风格）。
@@ -188,7 +188,7 @@ providers:
   # 单模型 → 注册 id = 条目 id
   - { id: main, plugin: opencode-provider, model: deepseek-v4.1-flash }
   # 显式批量 → 只展开列出的模型
-  - { id: free, plugin: opencode-provider, models: [deepseek-v4-flash-free] }
+  - { id: free, plugin: opencode-provider, models: [deepseek-v4.1-flash-free] }
   # kind 直接指定（向后兼容）：模型未命中目录时回落到插件级默认
   - { id: fallback, kind: opencode }
 ```

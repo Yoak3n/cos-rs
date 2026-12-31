@@ -29,7 +29,7 @@
       # 省略 model/models（无 group）→ 插件目录全量展开（go+zen 全部模型）；条目 id 即组链
       # - { id: all, plugin: opencode-provider }
       # 显式裁剪 / 单模型快捷方式（注册 id = 条目 id）
-      # - { id: free, plugin: opencode-provider, models: [deepseek-v4-flash-free] }
+      # - { id: free, plugin: opencode-provider, models: [deepseek-v4.1-flash-free] }
       # - { id: main, plugin: opencode-provider, model: deepseek-v4.1-flash }
       # 自定义 Provider：纯配置接任意 OpenAI 兼容端点（无需写代码）
       # - { id: my-api, plugin: custom-provider }        # custom 目录为空 → 需显式 model

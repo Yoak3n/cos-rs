@@ -9,7 +9,7 @@
 //!     providers:
 //!       - { id: go, plugin: opencode-provider }                    # 省略模型 → 插件目录全量展开
 //!       - { id: zen, plugin: opencode-provider,
-//!           models: [deepseek-v4-flash-free] }                    # 显式裁剪
+//!           models: [deepseek-v4.1-flash-free] }                 # 显式裁剪
 //!     chains:
 //!       - { id: main, providers: [go, zen] }                      # 组 id 自动展开
 //! ```

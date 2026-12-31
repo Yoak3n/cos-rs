@@ -48,7 +48,7 @@ fn builtin_catalog_covers_go_and_zen_models_with_own_endpoints() {
     assert_eq!(go.api_style, "openai");
     let zen = BUILTIN_MODELS
         .iter()
-        .find(|entry| entry.model == "deepseek-v4-flash-free")
+        .find(|entry| entry.model == "deepseek-v4.1-flash-free")
         .expect("内置 zen 模型");
     assert_eq!(zen.base_url, ZEN_BASE_URL);
     // go/zen 端点确实不一致（需求前提）
@@ -107,7 +107,7 @@ fn config_models_override_builtin_catalog() {
     assert!(
         merged
             .iter()
-            .any(|entry| entry.model == "deepseek-v4-flash-free")
+            .any(|entry| entry.model == "deepseek-v4.1-flash-free")
     );
 }
 
@@ -135,7 +135,7 @@ fn apply_registers_kind_with_catalog() {
         registry
             .build(
                 OPENCODE_KIND,
-                &json!({ "model": "deepseek-v4-flash-free", "api_key": "k" })
+                &json!({ "model": "deepseek-v4.1-flash-free", "api_key": "k" })
             )
             .is_ok()
     );

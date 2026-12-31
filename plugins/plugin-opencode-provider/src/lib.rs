@@ -16,7 +16,7 @@
 //! 模型级目录 < 条目 config），provider 条目通常只需写 `model` + `api_key`：
 //! - `plan: go`  → Console Go 网关：OpenAI 风格 `https://opencode.ai/inference/go/openai/v1`，
 //!   Anthropic 风格 `https://opencode.ai/inference/go/anthropic/v1`；
-//! - `plan: zen` → `https://opencode.ai/zen/v1`（Zen 按量网关）；
+//! - `plan: zen` → Console 按量网关 `https://opencode.ai/inference/openai/v1`；
 //! - `config.api_key` 为**插件级 api_key**（支持 `${ENV_VAR}` 展开）——条目可省略
 //!   `api_key`（条目仍可覆盖）；模型目录条目内也可带 api_key（模型级）；
 //! - `config.models` 可**追加/覆盖**目录条目（同名模型后者生效）——新模型或私有网关
@@ -47,8 +47,8 @@ use serde::Deserialize;
 pub const GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 /// OpenCode Go 的 Anthropic Messages 网关基地址（`plan: go`）。
 pub const GO_ANTHROPIC_BASE_URL: &str = "https://opencode.ai/inference/go/anthropic/v1";
-/// Zen 按量网关端点（`plan: zen`）。
-pub const ZEN_BASE_URL: &str = "https://opencode.ai/zen/v1";
+/// Zen/按量网关的 OpenAI 兼容基地址（`plan: zen`）。
+pub const ZEN_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
 
 /// opencode kind（宿主 `--llm-*` 解析用；本插件在 apply 时注册进 LlmRegistry）。
 /// kind 归插件所有（适配器 crate 是通用 OpenAI 兼容实现，不绑定 kind）。
@@ -136,8 +136,8 @@ pub const BUILTIN_MODELS: &[BuiltinModel] = &[
     entry("subq-savant-1.5", "go", GO_BASE_URL, "responses"),
     entry("iceman-contributor-free", "go", GO_BASE_URL, "openai"),
     entry("beam-contributor", "go", GO_BASE_URL, "openai"),
-    // ---- zen 套餐（按量，opencode.ai/zen/v1）----
-    entry("deepseek-v4-flash-free", "zen", ZEN_BASE_URL, "openai"),
+    // ---- zen 套餐（按量/免费模型，Console 网关）----
+    entry("deepseek-v4.1-flash-free", "zen", ZEN_BASE_URL, "openai"),
 ];
 
 impl BuiltinModel {
