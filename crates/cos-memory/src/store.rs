@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use cos_core::Service;
 use cos_llm::LlmAdapter;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::{MemoryError, Result};
 
@@ -119,10 +119,19 @@ pub struct Topic {
     pub tier: Tier,
     /// 当前权重（遗忘曲线）。
     pub weight: f64,
+    /// 权重锚点时间（epoch 毫秒）：`weight` 在该时刻结算，之后按 tier 速率衰减。
+    pub weight_updated_at_ms: i64,
     /// 唤醒次数（recall 命中累积）。
     pub activation_count: i64,
     /// 保守新建标记（LLM 不确定）。
     pub uncertain: bool,
+}
+
+impl Topic {
+    /// 在 `ts` 时刻的有效权重（只投影，不写库；时间回拨不降低/增加权重）。
+    pub fn effective_weight_at(&self, ts: i64) -> f64 {
+        decayed_weight(self.weight, self.tier, self.weight_updated_at_ms, ts)
+    }
 }
 
 /// 关系卡（单行，常驻注入）。
@@ -148,7 +157,10 @@ pub struct MemoryStore {
     llm: Arc<dyn LlmAdapter>,
 }
 
-/// 打开时执行的 schema。
+/// 当前 schema 版本（SQLite `PRAGMA user_version`）。
+const SCHEMA_VERSION: i64 = 1;
+
+/// 最新 schema（新库直接建；旧库迁移后补表/索引）。
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS events (
   event_id   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,6 +180,7 @@ CREATE TABLE IF NOT EXISTS topics (
   n_times            INTEGER NOT NULL DEFAULT 1,
   tier               TEXT NOT NULL DEFAULT 'episodic',
   weight             REAL NOT NULL DEFAULT 1.0,
+  weight_updated_at_ms INTEGER NOT NULL DEFAULT 0,
   activation_count   INTEGER NOT NULL DEFAULT 0,
   uncertain          INTEGER NOT NULL DEFAULT 0
 );
@@ -211,9 +224,68 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// 从锚点时刻 `anchor_ms` 衰减到 `ts` 的有效权重（`ts < anchor_ms` 时不衰减）。
+fn decayed_weight(weight: f64, tier: Tier, anchor_ms: i64, ts: i64) -> f64 {
+    let elapsed_days = ts.saturating_sub(anchor_ms).max(0) as f64 / 86_400_000.0;
+    weight * (-tier.decay_rate() * elapsed_days).exp()
+}
+
+/// 列是否存在（迁移用）。
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 版本化事务迁移：旧库（user_version = 0）补 `weight_updated_at_ms` 并初始化锚点。
+///
+/// 旧库没有上次结算时间：锚点按迁移时刻与 `last_discussed_at` 的较大值初始化，
+/// 保留现有权重（放弃迁移前无法确认的未结算衰减）。迁移在单个事务内完成，失败回滚。
+fn migrate(conn: &mut Connection, migrated_at: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(MemoryError::Invalid(format!(
+            "记忆库 schema 版本 {version} 高于当前支持的 {SCHEMA_VERSION}"
+        )));
+    }
+    if version < SCHEMA_VERSION {
+        let has_topics: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'topics')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_topics && !has_column(&tx, "topics", "weight_updated_at_ms")? {
+            tx.execute_batch(
+                "ALTER TABLE topics ADD COLUMN weight_updated_at_ms INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if has_topics {
+            tx.execute(
+                "UPDATE topics SET weight_updated_at_ms = MAX(?1, last_discussed_at)
+                 WHERE weight_updated_at_ms = 0",
+                [migrated_at],
+            )?;
+        }
+        tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// 新主题 id（不透明、稳定）。
 fn new_topic_id() -> String {
-    format!("t-{:016x}", now_ms() as u64)
+    // 同一毫秒内连续新建多个主题也必须唯一（进程内单调序号）。
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("t-{:016x}-{:06x}", now_ms() as u64, seq & 0xff_ffff)
 }
 
 impl MemoryStore {
@@ -224,13 +296,14 @@ impl MemoryStore {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
+        let mut conn = Connection::open(path)?;
+        let now = now_ms();
+        migrate(&mut conn, now)?;
         let store = Self {
             conn: Mutex::new(conn),
             llm,
         };
-        store.apply_decay(now_ms())?;
+        store.apply_decay(now)?;
         Ok(store)
     }
 
@@ -244,7 +317,8 @@ impl MemoryStore {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
             "SELECT topic_id, canonical_name, aliases, state_summary, created_at,
-                    last_discussed_at, n_times, tier, weight, activation_count, uncertain
+                    last_discussed_at, n_times, tier, weight, activation_count, uncertain,
+                    weight_updated_at_ms
              FROM topics ORDER BY last_discussed_at DESC",
         )?;
         let rows = statement.query_map([], row_to_topic)?;
@@ -257,7 +331,8 @@ impl MemoryStore {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
             "SELECT topic_id, canonical_name, aliases, state_summary, created_at,
-                    last_discussed_at, n_times, tier, weight, activation_count, uncertain
+                    last_discussed_at, n_times, tier, weight, activation_count, uncertain,
+                    weight_updated_at_ms
              FROM topics WHERE topic_id = ?1",
         )?;
         let mut rows = statement.query_map([topic_id], row_to_topic)?;
@@ -363,12 +438,14 @@ impl MemoryStore {
         rows.map_err(Into::into)
     }
 
-    /// 应用遗忘曲线：按 tier 衰减；低于阈值 → 删除主题行（events 保留，真相源不改）。
+    /// 应用遗忘曲线：从各主题锚点结算到 `ts`，锚点推进到 `ts`（时间回拨不回退）；
+    /// 低于阈值 → 删除主题行（events 保留，真相源不改）。结算与推进锚点在同一事务内完成。
     pub fn apply_decay(&self, ts: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let topics = {
             let mut statement =
-                conn.prepare("SELECT topic_id, tier, weight, last_discussed_at FROM topics")?;
+                tx.prepare("SELECT topic_id, tier, weight, weight_updated_at_ms FROM topics")?;
             let rows = statement.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -379,19 +456,19 @@ impl MemoryStore {
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
-        for (topic_id, tier, weight, last) in topics {
+        for (topic_id, tier, weight, anchor) in topics {
             let tier = Tier::parse(&tier)?;
-            let days = ((ts - last) as f64) / 86_400_000.0;
-            let decayed = weight * (-tier.decay_rate() * days).exp();
+            let decayed = decayed_weight(weight, tier, anchor, ts);
             if decayed < tier.forget_threshold() {
-                conn.execute("DELETE FROM topics WHERE topic_id = ?1", [&topic_id])?;
+                tx.execute("DELETE FROM topics WHERE topic_id = ?1", [&topic_id])?;
             } else {
-                conn.execute(
-                    "UPDATE topics SET weight = ?1 WHERE topic_id = ?2",
-                    params![decayed, topic_id],
+                tx.execute(
+                    "UPDATE topics SET weight = ?1, weight_updated_at_ms = ?2 WHERE topic_id = ?3",
+                    params![decayed, anchor.max(ts), topic_id],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -428,30 +505,72 @@ impl MemoryStore {
         scored
     }
 
-    /// 主题最近讨论时间（召回命中时刷新 + 激活）。
+    /// 主题最近讨论时间（显式激活：先按有效权重结算，再刷新讨论时间/次数/权重）。
     pub fn activate(&self, topic_id: &str, ts: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE topics SET activation_count = activation_count + 1,
-                               last_discussed_at = ?1,
-                               weight = MIN(1.0, weight * 1.1)
-             WHERE topic_id = ?2",
-            params![ts, topic_id],
-        )?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = {
+            let mut statement = tx.prepare(
+                "SELECT tier, weight, weight_updated_at_ms, last_discussed_at
+                 FROM topics WHERE topic_id = ?1",
+            )?;
+            let mut rows = statement.query([topic_id])?;
+            if let Some(row) = rows.next()? {
+                let tier = Tier::parse(&row.get::<_, String>(0)?)?;
+                Some((
+                    tier,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((tier, weight, anchor, last)) = row {
+            let effective = decayed_weight(weight, tier, anchor, ts);
+            let new_weight = (effective * 1.1).min(1.0);
+            tx.execute(
+                "UPDATE topics SET activation_count = activation_count + 1,
+                                   last_discussed_at = ?1,
+                                   weight = ?2,
+                                   weight_updated_at_ms = ?3
+                 WHERE topic_id = ?4",
+                params![last.max(ts), new_weight, anchor.max(ts), topic_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
     /// demote：权重压低（可逆的减弱，删除交给遗忘曲线）。
     pub fn weaken(&self, topic_id: &str, factor: f64, reason: Option<&str>, ts: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE topics SET weight = weight * ?1 WHERE topic_id = ?2",
-            params![factor, topic_id],
-        )?;
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = {
+            let mut statement = tx.prepare(
+                "SELECT tier, weight, weight_updated_at_ms FROM topics WHERE topic_id = ?1",
+            )?;
+            let mut rows = statement.query([topic_id])?;
+            if let Some(row) = rows.next()? {
+                let tier = Tier::parse(&row.get::<_, String>(0)?)?;
+                Some((tier, row.get::<_, f64>(1)?, row.get::<_, i64>(2)?))
+            } else {
+                None
+            }
+        };
+        if let Some((tier, weight, anchor)) = row {
+            let effective = decayed_weight(weight, tier, anchor, ts);
+            tx.execute(
+                "UPDATE topics SET weight = ?1, weight_updated_at_ms = ?2 WHERE topic_id = ?3",
+                params![effective * factor, anchor.max(ts), topic_id],
+            )?;
+        }
+        tx.execute(
             "INSERT INTO self_history (kind, topic_id, content, ts) VALUES ('demote', ?1, ?2, ?3)",
             params![topic_id, reason.unwrap_or("agent 主动淡忘"), ts],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -489,8 +608,9 @@ impl MemoryStore {
         conn.execute(
             "INSERT INTO topics
                (topic_id, canonical_name, aliases, state_summary, created_at,
-                last_discussed_at, n_times, tier, weight, activation_count, uncertain)
-             VALUES (?1, ?2, '[]', ?3, ?4, ?4, 1, ?5, 1.0, 0, ?6)",
+                last_discussed_at, n_times, tier, weight, weight_updated_at_ms,
+                activation_count, uncertain)
+             VALUES (?1, ?2, '[]', ?3, ?4, ?4, 1, ?5, 1.0, ?4, 0, ?6)",
             params![
                 topic_id,
                 canonical_name,
@@ -503,7 +623,7 @@ impl MemoryStore {
         Ok(topic_id)
     }
 
-    /// 合并更新主题行（Merge）。
+    /// 合并更新主题行（Merge）：先结算有效权重，再更新状态/讨论时间/次数/别名（同一事务）。
     pub fn update_topic_merged(
         &self,
         topic_id: &str,
@@ -512,11 +632,41 @@ impl MemoryStore {
         ts: i64,
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = {
+            let mut statement = tx.prepare(
+                "SELECT tier, weight, weight_updated_at_ms, last_discussed_at
+                 FROM topics WHERE topic_id = ?1",
+            )?;
+            let mut rows = statement.query([topic_id])?;
+            if let Some(row) = rows.next()? {
+                let tier = Tier::parse(&row.get::<_, String>(0)?)?;
+                Some((
+                    tier,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            } else {
+                None
+            }
+        };
+        let Some((tier, weight, anchor, last)) = row else {
+            tx.commit()?;
+            return Ok(());
+        };
+        let effective = decayed_weight(weight, tier, anchor, ts);
         tx.execute(
-            "UPDATE topics SET state_summary = ?1, last_discussed_at = ?2, n_times = n_times + 1
-             WHERE topic_id = ?3",
-            params![state_summary, ts, topic_id],
+            "UPDATE topics SET state_summary = ?1, last_discussed_at = ?2, n_times = n_times + 1,
+                               weight = ?3, weight_updated_at_ms = ?4
+             WHERE topic_id = ?5",
+            params![
+                state_summary,
+                last.max(ts),
+                effective,
+                anchor.max(ts),
+                topic_id
+            ],
         )?;
         if let Some(alias) = alias {
             let aliases_json: String = tx.query_row(
@@ -564,6 +714,7 @@ fn row_to_topic(row: &rusqlite::Row<'_>) -> rusqlite::Result<Topic> {
             )
         })?,
         weight: row.get(8)?,
+        weight_updated_at_ms: row.get(11)?,
         activation_count: row.get(9)?,
         uncertain: row.get::<_, i64>(10)? != 0,
     })

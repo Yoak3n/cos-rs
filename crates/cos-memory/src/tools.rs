@@ -40,7 +40,8 @@ pub async fn remember_fact(
     }
 }
 
-/// recall：查（对话中取用；命中即唤醒）。
+/// recall：显式检索（兼容保留；命中即唤醒，有写入副作用）。
+/// 自动注入/普通查询请用 [`peek_memories`]。
 pub async fn recall_memories(
     store: &MemoryStore,
     query: &str,
@@ -49,8 +50,13 @@ pub async fn recall_memories(
     store.recall(query, limit).await
 }
 
+/// peek：纯读检索（不结算、不激活），自动注入/重连/普通查询用。
+pub fn peek_memories(store: &MemoryStore, query: &str, limit: usize) -> Result<RecallOutcome> {
+    store.peek_at(query, limit, now_ms())
+}
+
 /// inventory：盘点（"我关于 X 知道什么 / 我整体知道什么"）。
-/// 有 query → 词法过滤；无 → 全部按权重降序。
+/// 有 query → 词法过滤；无 → 全部按有效权重降序（低于遗忘阈值的不返回）。
 pub fn inventory_topics(
     store: &MemoryStore,
     query: Option<&str>,
@@ -60,6 +66,7 @@ pub fn inventory_topics(
     let mut hits: Vec<MemoryHit> = store
         .topics()?
         .into_iter()
+        .filter(|topic| topic.effective_weight_at(ts) >= topic.tier.forget_threshold())
         .filter(|topic| match query {
             Some(query) => {
                 let name = bigram_similarity(query, &topic.canonical_name).max(
@@ -74,15 +81,18 @@ pub fn inventory_topics(
             }
             None => true,
         })
-        .map(|topic| MemoryHit {
-            when: crate::recall::humanize(ts - topic.last_discussed_at),
-            topic_id: topic.topic_id,
-            canonical_name: topic.canonical_name,
-            state_summary: topic.state_summary,
-            last_discussed_at: topic.last_discussed_at,
-            n_times: topic.n_times,
-            tier: topic.tier,
-            confidence: topic.weight,
+        .map(|topic| {
+            let effective = topic.effective_weight_at(ts);
+            MemoryHit {
+                when: crate::recall::humanize(ts.saturating_sub(topic.last_discussed_at).max(0)),
+                topic_id: topic.topic_id,
+                canonical_name: topic.canonical_name,
+                state_summary: topic.state_summary,
+                last_discussed_at: topic.last_discussed_at,
+                n_times: topic.n_times,
+                tier: topic.tier,
+                confidence: effective,
+            }
         })
         .collect();
     hits.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));

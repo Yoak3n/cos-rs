@@ -147,6 +147,11 @@ async fn turn_absorbed_then_recalled_and_injected() {
         last.contains("你是陪伴助手"),
         "原 system（persona 段文本）应保留: {last}"
     );
+    let topics = store.topics().unwrap();
+    assert_eq!(
+        topics[0].activation_count, 0,
+        "自动注入必须走纯读，不得激活/强化记忆"
+    );
 
     drop(ctx);
     let _ = std::fs::remove_file(&path);

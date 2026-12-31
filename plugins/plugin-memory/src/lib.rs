@@ -18,7 +18,7 @@ use cos_agent::{
 use cos_core::{Context, CoreError, CoreResult, EffectHandle, Plugin, Validate};
 use cos_llm::{LlmRegistry, LlmRequest, Message};
 use cos_memory::{
-    MemoryHit, MemoryStore, demote_topic, inventory_topics, now_ms, recall_memories, remember_fact,
+    MemoryHit, MemoryStore, demote_topic, inventory_topics, now_ms, peek_memories, remember_fact,
     turn_pair_from_text,
 };
 use cos_session::SessionEventData;
@@ -109,7 +109,8 @@ impl Tool for RecallTool {
         let query = run.arguments["query"].as_str().unwrap_or("").to_string();
         let limit = run.arguments["limit"].as_u64().unwrap_or(5) as usize;
         Box::pin(async move {
-            match recall_memories(&store, &query, limit).await {
+            // 普通工具查询是纯读：不结算、不激活（显式强化只走用户证据路径）。
+            match peek_memories(&store, &query, limit) {
                 Ok(outcome) if outcome.none => Ok(ToolOutcome::ok(
                     "无相关记忆（诚实出口：这是新话题吗？）".to_string(),
                 )),
@@ -575,10 +576,10 @@ fn turn_text(session: &cos_session::Session, turn: u32) -> (String, String) {
 async fn build_memory_section(store: &MemoryStore, query: Option<&str>) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
 
-    // Mode A：主动 recall（命中即唤醒）
+    // Mode A：主动 recall（纯读，不唤醒；避免每次请求都强化/加速遗忘）
     let mut mode_a_hit = false;
     if let Some(query) = query
-        && let Ok(outcome) = recall_memories(store, query, 3).await
+        && let Ok(outcome) = peek_memories(store, query, 3)
         && !outcome.none
     {
         mode_a_hit = true;

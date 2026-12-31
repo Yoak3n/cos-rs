@@ -439,3 +439,13 @@ cos-core 公开 API 一律返回 `CoreError`（thiserror）；插件内部实现
   patch 形状）+ 集成测试 4 项（层叠顺序、自动应用去重、第三方 insert、缺失文件
   fail loud）+ e2e `dlopen_patch_injects_third_party_plugin`（第三方 patch 注入
   dlopen 条目 → dump 完整列表 + source 标注 + 清单参与依赖图）。
+
+## 桌面助理 P1——衰减锚点、纯读检索与迁移
+
+- **时间只结算一次**：`topics` 新增 `weight_updated_at_ms` 锚点；`weight` 是锚点时刻权重，有效权重 = `weight × exp(-rate × max(0, now - anchor) / 86400000)`（`Topic::effective_weight_at`）。`last_discussed_at` 只表达真实讨论时间。
+- **维护与写路径**：`apply_decay(ts)` 在一个 Immediate 事务里结算并推进锚点（时间回拨不倒退），低于阈值删主题行；`activate`/`weaken`/`update_topic_merged` 先按有效权重结算再落新值。`insert_topic` 锚点 = 事件时间 `ts`。
+- **版本化迁移**：`PRAGMA user_version = 1`。旧库（version 0 且有 `topics`）在单事务内 `ALTER TABLE` 补锚点列、按 `MAX(迁移时刻, last_discussed_at)` 初始化、保留原权重，再建缺失表/索引并推进版本；失败整体回滚。迁移前无法确认的未结算衰减放弃。
+- **读/写语义分离**：新增 `MemoryStore::peek_at(query, limit, ts)` 纯读（不结算/不激活/不写任何行），共用 `score_topic` 排序；前台排序乘有效权重并过滤低于阈值话题，无命中保留 `none` 出口。`recall`/`recall_memories` 保留显式激活兼容并标注副作用。`plugin-memory` 自动注入与 recall 工具改用 `peek_memories`，`inventory` 用有效权重并过滤低于阈值。`recent_feed` 同样过滤已低于阈值的话题。
+- **主题 id**：同一毫秒内连续新建主题会撞 `topic_id`（`now_ms` 精度），在 id 中加入进程内原子序号保证唯一（不透明格式不变）。
+- **验证**：新增 `crates/cos-memory/tests/p1_decay.rs` 9 项（一次 vs 每日结算、90 天清理一致、同刻重复结算、纯读 100 次不变、阈值过滤、时间回拨、阈值边界、衰减后激活/减弱/合并、旧库迁移与幂等、迁移失败回滚重试、recall 兼容）；`plugin-memory/tests/agent_wiring` 增加自动注入不激活断言。`cargo fmt --check`、`cargo test --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全通过。
+

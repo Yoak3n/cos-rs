@@ -27,4 +27,4 @@ pub use error::MemoryError;
 pub use pipeline::{ApplyOutcome, Resolution, TurnPair, turn_pair_from_text};
 pub use recall::{MemoryHit, ModeBFeed, RecallOutcome};
 pub use store::{FactAction, FactKind, MemoryStore, RelationCard, Tier, Topic, now_ms};
-pub use tools::{demote_topic, inventory_topics, recall_memories, remember_fact};
+pub use tools::{demote_topic, inventory_topics, peek_memories, recall_memories, remember_fact};
