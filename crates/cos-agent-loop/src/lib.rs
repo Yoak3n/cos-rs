@@ -10,6 +10,7 @@
 //! `agent/request-error` 重试、`agent/turn-stopping`、持久化 resume 留待后续阶段。
 
 #![warn(missing_docs)]
+pub mod scene;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

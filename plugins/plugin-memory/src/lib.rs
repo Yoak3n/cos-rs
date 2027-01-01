@@ -504,7 +504,10 @@ fn register_digest_hook(
                 return;
             }
             let transcript = transcript_text(&session);
-            if let Err(error) = store.digest(&transcript, now_ms()).await {
+            if let Err(error) = store
+                .digest_session(session.id(), session.created_at_ms(), transcript, now_ms())
+                .await
+            {
                 eprintln!("[memory] digest 失败: {error}");
                 return;
             }
@@ -513,22 +516,22 @@ fn register_digest_hook(
     })
 }
 
-/// 会话日志 → 完整转录（digest 输入；turn 边界打标）。
-fn transcript_text(session: &cos_session::Session) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for event in session.events() {
-        match &event.data {
-            SessionEventData::TurnStart { turn } => lines.push(format!("— turn {turn} —")),
-            SessionEventData::UserMessage(message) => {
-                lines.push(format!("用户: {}", message.content));
-            }
-            SessionEventData::AssistantMessage { message, .. } => {
-                lines.push(format!("助手: {}", message.text()));
-            }
-            _ => {}
-        }
-    }
-    lines.join("\n")
+/// 会话日志 → 带序号的非空消息。
+fn transcript_text(session: &cos_session::Session) -> Vec<(u64, String)> {
+    session
+        .events()
+        .into_iter()
+        .filter_map(|event| {
+            let (role, text) = match event.data {
+                cos_session::SessionEventData::UserMessage(message) => ("用户", message.content),
+                cos_session::SessionEventData::AssistantMessage { message, .. } => {
+                    ("助手", message.text())
+                }
+                _ => return None,
+            };
+            (!text.trim().is_empty()).then(|| (event.seq, format!("{role}: {text}")))
+        })
+        .collect()
 }
 
 /// 请求里最后一条用户消息文本（recall 查询）。

@@ -421,21 +421,60 @@ impl MemoryStore {
     /// 开始前把待处理摘要持久化（进程退出/崩溃/超时后保留），成功后在同一事务里
     /// 删除；失败时记录尝试次数与错误，供下次启动补偿。
     pub async fn digest(&self, transcript: &str, ts: i64) -> Result<()> {
-        self.digest_with_key(transcript, ts, None).await
+        if !has_content(transcript) {
+            return Ok(());
+        }
+        let head = truncate_chars(transcript, DIGEST_TRANSCRIPT_CAP);
+        let key = pending_digest_key(&head, ts);
+        self.enqueue_pending_digest(&key, &head, ts)?;
+        self.run_pending_digest(&key, &head, ts).await.map(|_| ())
     }
 
-    async fn digest_with_key(
+    /// Queue new session messages exactly once across idle hooks and shutdown.
+    /// The cursor tracks durable enqueue, including work awaiting recovery.
+    pub async fn digest_session(
         &self,
-        transcript: &str,
+        session: &str,
+        created: u64,
+        lines: Vec<(u64, String)>,
         ts: i64,
-        existing_key: Option<&str>,
     ) -> Result<()> {
-        let head = truncate_chars(transcript, DIGEST_TRANSCRIPT_CAP);
-        let key = existing_key
-            .map(str::to_string)
-            .unwrap_or_else(|| pending_digest_key(&head, ts));
-        self.enqueue_pending_digest(&key, &head, ts)?;
-        self.run_pending_digest(&key, &head, ts).await
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let cursor = format!("digest_cursor:{created}:{session}");
+        let queued=self.with_tx(|tx|{
+            let after:u64=tx.query_row("SELECT COALESCE((SELECT value FROM session_state WHERE key=?1),'0')",[&cursor],|r|r.get::<_,String>(0))?.parse().map_err(|_|MemoryError::Invalid("摘要进度无效".into()))?;
+            let mut end=after;
+            let mut chunks=Vec::new();
+            let mut text=String::new();
+            let mut chars=0;
+            for (seq,line) in &lines{
+                if *seq<=after||!has_content(line){continue;}
+                let n=line.chars().count();
+                if !text.is_empty() && chars+n+1>DIGEST_TRANSCRIPT_CAP {
+                    chunks.push((end,std::mem::take(&mut text)));chars=0;
+                }
+                if !text.is_empty(){text.push('\n');chars+=1;}
+                text.push_str(line); chars += n; end = *seq;
+            }
+            if end==after{return Ok(Vec::new());}
+            chunks.push((end,text));
+            let mut queued=Vec::new();
+            let now=now_ms();
+            for (index,(seq,text)) in chunks.into_iter().enumerate(){
+                let head=truncate_chars(&text,DIGEST_TRANSCRIPT_CAP);
+                let key=pending_digest_key(&cursor,seq as i64);
+                tx.execute("INSERT INTO pending_digests(request_key,transcript,ts,attempts,last_error,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,0,NULL,?4,?5)",params![key,head,ts,now,now+index as i64])?;
+                queued.push((key,head));
+            }
+            tx.execute("INSERT INTO session_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![cursor,end.to_string()])?;
+            Ok(queued)
+        })?;
+        for (key, text) in queued {
+            self.run_pending_digest(&key, &text, ts).await?;
+        }
+        Ok(())
     }
 
     fn enqueue_pending_digest(&self, key: &str, transcript: &str, ts: i64) -> Result<()> {
@@ -466,8 +505,25 @@ impl MemoryStore {
         });
     }
 
-    async fn run_pending_digest(&self, key: &str, transcript: &str, ts: i64) -> Result<()> {
+    async fn run_pending_digest(&self, key: &str, transcript: &str, ts: i64) -> Result<bool> {
         let _pipeline = self.begin_pipeline().await;
+        // Another worker may have applied or cancelled the snapshot while we waited.
+        if !self.with_tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_digests WHERE request_key=?1)",
+                [key],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })? {
+            return Ok(false);
+        }
+        if !has_content(transcript) {
+            self.with_tx(|tx| {
+                tx.execute("DELETE FROM pending_digests WHERE request_key=?1", [key])?;
+                Ok(())
+            })?;
+            return Ok(false);
+        }
         let result = async {
             for _ in 0..MAX_PLAN_ATTEMPTS {
                 let card = self.card()?;
@@ -520,7 +576,7 @@ impl MemoryStore {
                     decay_topics_tx(tx, ts)?;
                     Ok(())
                 })?;
-                return Ok(());
+                return Ok(true);
             }
             Err(MemoryError::Invalid(
                 "摘要提交并发冲突，稍后重试".into(),
@@ -538,7 +594,7 @@ impl MemoryStore {
     pub async fn digest_pending(&self) -> Result<usize> {
         let rows: Vec<(String, String, i64)> = self.with_tx(|tx| {
             let mut statement = tx.prepare(
-                "SELECT request_key, transcript, ts FROM pending_digests ORDER BY created_at_ms, request_key",
+                "SELECT request_key, transcript, ts FROM pending_digests ORDER BY created_at_ms, request_key LIMIT 8",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
@@ -547,12 +603,16 @@ impl MemoryStore {
                 .map_err(Into::into)
         })?;
         let mut applied = 0usize;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         for (key, transcript, ts) in rows {
-            match self.digest_with_key(&transcript, ts, Some(&key)).await {
-                Ok(()) => applied += 1,
-                Err(error) => {
-                    eprintln!("[memory] 待处理摘要补偿失败（{key}）: {error}");
-                }
+            match tokio::time::timeout_at(deadline, self.run_pending_digest(&key, &transcript, ts))
+                .await
+            {
+                Ok(Ok(true)) => applied += 1,
+                Ok(Ok(false)) => {}
+                Err(_) => break,
+                Ok(Err(MemoryError::Llm(e))) if e.code == cos_llm::LlmErrorCode::Auth => break,
+                Ok(Err(_)) => eprintln!("[memory] 摘要补偿失败，已保留待处理记录"),
             }
         }
         Ok(applied)
@@ -575,6 +635,19 @@ impl MemoryStore {
 
 /// digest 转录头上限（字符）。
 const DIGEST_TRANSCRIPT_CAP: usize = 12_000;
+
+fn has_content(text: &str) -> bool {
+    text.lines().map(str::trim).any(|line| {
+        if line
+            .strip_prefix("— turn ")
+            .and_then(|v| v.strip_suffix(" —"))
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+        {
+            return false;
+        }
+        !matches!(line, "" | "用户:" | "助手:")
+    })
+}
 
 fn pending_digest_key(transcript: &str, ts: i64) -> String {
     let mut hasher = DefaultHasher::new();

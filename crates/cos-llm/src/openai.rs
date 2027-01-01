@@ -366,6 +366,49 @@ impl OpenAiAdapter {
 }
 
 impl LlmAdapter for OpenAiAdapter {
+    // The ordinary stream spawns a detached task and can replay a failed SSE call.
+    // Keep this future owned by its caller so dropping the scene cancels the HTTP work.
+    fn scene_stream(
+        &self,
+        request: &LlmRequest,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> LlmStream {
+        let req = self.build_request(request, false);
+        Box::pin(
+            futures::stream::once(async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let attempt = async {
+                    let client = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .retry(reqwest::retry::never())
+                        .build()
+                        .ok()?;
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return None;
+                    }
+                    single_shot(&client, req.ok()?, &tx).await.ok()
+                }
+                .await;
+                if attempt.is_none() {
+                    return futures::stream::iter(vec![Err(LlmError::new(
+                        LlmErrorCode::Other,
+                        "scene request failed",
+                    ))]);
+                }
+                drop(tx);
+                let mut chunks = Vec::new();
+                while let Some(chunk) = rx.recv().await {
+                    chunks.push(chunk)
+                }
+                futures::stream::iter(chunks)
+            })
+            .flatten(),
+        )
+    }
+
+    fn direct_scene_target(&self) -> bool {
+        true
+    }
     fn id(&self) -> &str {
         "openai"
     }
@@ -887,5 +930,66 @@ mod tests {
         let completion: Completion =
             serde_json::from_str(r#"{"choices":null,"usage":null}"#).unwrap();
         assert!(completion.choices.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn scene_http_never_replays_or_redirects() {
+        for status in ["503 Unavailable", "307 Temporary Redirect"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let provider=build_openai(&serde_json::json!({"base_url":format!("http://{addr}"),"api_key":"test","model":"mock","streaming":true,"input_content":["image"]})).unwrap();
+            let mut user = crate::UserMessage::new("fixture");
+            user.images = vec![
+                "data:image/jpeg;base64,/9j/Qf/Z".into(),
+                "data:image/jpeg;base64,/9j/Qv/Z".into(),
+            ];
+            let request = LlmRequest {
+                system: None,
+                messages: vec![Message::User(user)],
+                tools: vec![],
+            };
+            let mut stream = provider.scene_stream(&request, Arc::default());
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                loop {
+                    assert!(socket.read_buf(&mut buf).await.unwrap() > 0);
+                    let Some(idx) = buf.windows(4).position(|s| s == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&buf[idx + 4..]) {
+                        let parts = &body["messages"][0]["content"];
+                        assert_eq!(
+                            parts[1]["image_url"]["url"],
+                            "data:image/jpeg;base64,/9j/Qf/Z"
+                        );
+                        assert_eq!(
+                            parts[2]["image_url"]["url"],
+                            "data:image/jpeg;base64,/9j/Qv/Z"
+                        );
+                        break;
+                    }
+                }
+                socket.write_all(format!("HTTP/1.1 {status}\r\nLocation: http://{addr}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(server, async {
+                    assert!(stream.next().await.unwrap().is_err());
+                });
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

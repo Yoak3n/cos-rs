@@ -6,6 +6,10 @@ license.workspace = true
 description = "turn/step 驱动器，实现 cos-agent（P4）"
 
 [dependencies]
+base64 = "0.22"
+sha2 = "0.10"
+zune-jpeg = "0.4"
+getrandom = "0.4"
 cos-agent = { path = "../cos-agent", version = "0.1.0" }
 cos-core = { path = "../cos-core", version = "0.1.0" }
 cos-llm = { path = "../cos-llm", version = "0.1.0" }
@@ -19,4 +23,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 cos-test-support = { path = "../cos-test-support", version = "0.1.0" }

@@ -679,7 +679,7 @@ pub struct TokenUsage {
 }
 
 /// 一次模型请求（§6：参数窄、可 JSON 序列化）。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LlmRequest {
     /// 系统提示（无则省略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,6 +689,16 @@ pub struct LlmRequest {
     /// 工具 schema（P5 定型前为 JSON 占位）。
     #[serde(default)]
     pub tools: Vec<serde_json::Value>,
+}
+
+// Request diagnostics must not print user instructions, tool results or image URLs.
+impl std::fmt::Debug for LlmRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmRequest")
+            .field("messages", &self.messages.len())
+            .field("tools", &self.tools.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// LLM 适配器边界错误的**稳定机器码**：消费方按码分类决策（fallback 是否切换、
@@ -787,6 +797,14 @@ pub type LlmStream = Pin<Box<dyn futures::Stream<Item = Result<StreamChunk, LlmE
 
 /// LLM 适配器接缝（对象安全：同步方法 + boxed stream 返回）。
 pub trait LlmAdapter: Send + Sync {
+    /// True only for direct providers with no hidden fallback or retry routing.
+    fn direct_scene_target(&self) -> bool {
+        false
+    }
+    /// Single authorized attempt. Direct adapters with automatic fallback must override.
+    fn scene_stream(&self, request: &LlmRequest, cancel: Arc<AtomicBool>) -> LlmStream {
+        self.stream_with_cancel(request, Some(cancel))
+    }
     /// 适配器 id（同 provider 路由名）。
     fn id(&self) -> &str;
 

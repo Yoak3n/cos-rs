@@ -36,6 +36,7 @@ pub use cos_tools::{Tool, ToolGuard, ToolOutcome, ToolRegistry, ToolRun};
 // 框架各层（库嵌入时按需取用；模块别名 = 内部 crate 的完整再导出）。
 // 注：rpc 层经 `pub mod rpc` 再导出（模块内 `pub use cos_rpc::*`），避免与 CLI 宿主模块同名。
 pub use cos_agent as agent;
+pub use cos_agent_loop::scene;
 pub use cos_contract as contract;
 pub use cos_core as core;
 pub use cos_invariants as invariants;
@@ -415,7 +416,17 @@ pub async fn finish_with(
         let budget = config
             .finish_budget
             .unwrap_or(std::time::Duration::from_secs(15));
-        match tokio::time::timeout(budget, store.digest(&transcript, cos_memory::now_ms())).await {
+        match tokio::time::timeout(
+            budget,
+            store.digest_session(
+                agent.session().id(),
+                agent.session().created_at_ms(),
+                transcript,
+                cos_memory::now_ms(),
+            ),
+        )
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 eprintln!(
@@ -510,23 +521,21 @@ pub(crate) async fn wait_for_cancel(flag: Arc<AtomicBool>) {
 
 /// 会话日志 → 完整转录（会话末 digest 输入；turn 边界打标）。
 #[cfg(feature = "memory")]
-fn transcript_of(session: &cos_session::Session) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for event in session.events() {
-        match &event.data {
-            cos_session::SessionEventData::TurnStart { turn } => {
-                lines.push(format!("— turn {turn} —"));
-            }
-            cos_session::SessionEventData::UserMessage(message) => {
-                lines.push(format!("用户: {}", message.content));
-            }
-            cos_session::SessionEventData::AssistantMessage { message, .. } => {
-                lines.push(format!("助手: {}", message.text()));
-            }
-            _ => {}
-        }
-    }
-    lines.join("\n")
+fn transcript_of(session: &cos_session::Session) -> Vec<(u64, String)> {
+    session
+        .events()
+        .into_iter()
+        .filter_map(|event| {
+            let (role, text) = match event.data {
+                cos_session::SessionEventData::UserMessage(message) => ("用户", message.content),
+                cos_session::SessionEventData::AssistantMessage { message, .. } => {
+                    ("助手", message.text())
+                }
+                _ => return None,
+            };
+            (!text.trim().is_empty()).then(|| (event.seq, format!("{role}: {text}")))
+        })
+        .collect()
 }
 
 #[cfg(test)]

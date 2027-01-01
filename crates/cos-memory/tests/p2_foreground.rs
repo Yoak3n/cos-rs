@@ -484,7 +484,9 @@ async fn failed_digest_persists_pending_and_is_compensated_on_reopen() {
             MockReply::text(r#"{"text":"用户在练吉他"}"#),
         ],
     );
-    assert_eq!(reopened.digest_pending().await.unwrap(), 1);
+    let (a, b) = tokio::join!(reopened.digest_pending(), reopened.digest_pending());
+    assert_eq!(a.unwrap() + b.unwrap(), 1);
+    assert_eq!(reopened.digest_pending().await.unwrap(), 0);
     assert_eq!(reopened.pending_digest_count().unwrap(), 0);
     assert_eq!(reopened.card().unwrap().profile, "用户在练吉他");
     assert!(adapter.exhausted());
@@ -515,5 +517,66 @@ async fn digest_timeout_keeps_pending_for_next_startup() {
     );
     assert_eq!(reopened.digest_pending().await.unwrap(), 1);
     assert_eq!(reopened.card().unwrap().profile, "用户在练吉他");
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn empty_sessions_do_not_consume_requests() {
+    let path = temp_db("empty-sessions");
+    let (store, adapter) = open(
+        &path,
+        vec![MockReply::error(LlmErrorCode::Network, "unused")],
+    );
+    for ts in 0..20 {
+        store
+            .digest("— turn 1 —\n用户:  \n助手: ", ts)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.pending_digest_count().unwrap(), 0);
+    assert!(!adapter.exhausted());
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn idle_and_finish_share_durable_cursor() {
+    let path = temp_db("cursor");
+    let lines = vec![(2, "用户: 第一次".to_string())];
+    let (store, _) = open(
+        &path,
+        vec![MockReply::error(LlmErrorCode::Network, "offline")],
+    );
+    assert!(
+        store
+            .digest_session("s", 1, lines.clone(), 10)
+            .await
+            .is_err()
+    );
+    store
+        .digest_session("s", 1, lines.clone(), 11)
+        .await
+        .unwrap();
+    assert_eq!(store.pending_digest_count().unwrap(), 1);
+    drop(store);
+    let reply = || {
+        MockReply::text(r#"{"profile_notes":[],"agent_model_notes":[],"relationship_notes":[]}"#)
+    };
+    let (store, mock) = open(&path, vec![reply(), reply()]);
+    assert_eq!(store.digest_pending().await.unwrap(), 1);
+    store
+        .digest_session("s", 1, lines.clone(), 12)
+        .await
+        .unwrap();
+    assert!(!mock.exhausted());
+    let mut next = lines;
+    next.push((4, "助手: 第二次".to_owned()));
+    let (a, b) = tokio::join!(
+        store.digest_session("s", 1, next.clone(), 13),
+        store.digest_session("s", 1, next, 14)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert!(mock.exhausted());
+    assert_eq!(store.pending_digest_count().unwrap(), 0);
     cleanup(&path);
 }
