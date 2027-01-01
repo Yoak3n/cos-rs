@@ -1,3 +1,19 @@
 /target
 /sessions
 /cordis.yml
+
+# Local runtime credentials and data
+.env
+.env.*
+!.env.example
+**/secrets.json
+**/credentials.json
+**/*.pem
+**/*.key
+*.log
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm

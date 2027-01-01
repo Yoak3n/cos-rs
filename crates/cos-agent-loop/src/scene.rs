@@ -145,6 +145,7 @@ pub struct SceneTask {
     audit: Vec<Selection>,
     step: u32,
     pending: Vec<String>,
+    pending_images: Vec<UserMessage>,
 }
 impl SceneTask {
     /// Host-only promotion of validated, ordered JPEG payloads (bare Base64).
@@ -192,6 +193,7 @@ impl SceneTask {
             audit: vec![],
             step: 0,
             pending: vec![],
+            pending_images: vec![],
         })
     }
     /// Replayed references are metadata only. They cannot reopen old objects.
@@ -239,6 +241,17 @@ impl SceneTask {
         if !self.pending.is_empty() {
             return Err(Failure::Pending);
         }
+        let user = self.register_images(text, images, grant)?;
+        self.session.append(Event::UserMessage(user));
+        Ok(())
+    }
+
+    fn register_images(
+        &mut self,
+        text: &str,
+        images: Vec<String>,
+        grant: Grant,
+    ) -> Result<UserMessage, Failure> {
         self.check(Instant::now())?;
         if self.refs.len() + images.len() > 3
             || self.encoded_bytes + images.iter().map(String::capacity).sum::<usize>() > 12 << 20
@@ -255,8 +268,30 @@ impl SceneTask {
         self.refs.extend(batch.refs.iter().cloned());
         let mut user = UserMessage::new(text);
         user.images = batch.refs;
-        self.session.append(Event::UserMessage(user));
-        Ok(())
+        Ok(user)
+    }
+
+    /// Pair a trusted screenshot tool result with fresh, individually approved
+    /// images, not with paths or model-provided attachment references.
+    ///
+    /// The attachment is registered before the call is marked successful.
+    /// Image messages follow the complete block of paired tool results (some
+    /// adapters reject user messages interleaved with parallel tool results).
+    /// Only the disposable next private provider request resolves their pixels.
+    pub fn result_approved(
+        &mut self,
+        id: &str,
+        result: &str,
+        image_context: &str,
+        images: Vec<String>,
+        grant: Grant,
+    ) -> Result<(), Failure> {
+        if !self.pending.iter().any(|call| call == id) {
+            return Err(Failure::Pending);
+        }
+        let user = self.register_images(image_context, images, grant)?;
+        self.pending_images.push(user);
+        self.result(id, result)
     }
     /// Text-only corrections and answers cannot introduce attachments.
     pub fn followup(&self, text: &str) -> Result<(), Failure> {
@@ -285,6 +320,11 @@ impl SceneTask {
             },
             error: None,
         });
+        if self.pending.is_empty() {
+            for user in self.pending_images.drain(..) {
+                self.session.append(Event::UserMessage(user));
+            }
+        }
         Ok(())
     }
     /// Resolve only the original event in a disposable request. No retry or fallback.
@@ -387,6 +427,14 @@ impl SceneTask {
             }
         }
         let message = AssistantMessage::new(blocks);
+        let mut ids = std::collections::HashSet::new();
+        for block in &message.content {
+            if let ContentBlock::ToolUse { call } = block
+                && !ids.insert(call.call_id.as_str())
+            {
+                return Err(Failure::Pending);
+            }
+        }
         self.session.append(Event::AssistantMessage {
             turn: 1,
             step: self.step,
@@ -524,6 +572,105 @@ mod tests {
                 .iter()
                 .all(|r| !r.missing && r.refs == task.refs)
         );
+    }
+    struct Fresh(AtomicUsize);
+    impl LlmAdapter for Fresh {
+        fn id(&self) -> &str {
+            "fresh"
+        }
+        fn direct_scene_target(&self) -> bool {
+            true
+        }
+        fn input_content(&self) -> &[InputContent] {
+            &[InputContent::Image]
+        }
+        fn stream(&self, r: &LlmRequest) -> LlmStream {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let expected = fixtures();
+            if n == 0 {
+                let [Message::User(u)] = r.messages.as_slice() else {
+                    panic!()
+                };
+                assert_eq!(
+                    u.images,
+                    vec![format!("data:image/jpeg;base64,{}", expected[0])]
+                );
+                return Box::pin(futures::stream::iter(["refresh", "other"].into_iter().map(
+                    |id| {
+                        Ok(StreamChunk {
+                            delta: ChunkDelta::ToolUse {
+                                call: ToolCall {
+                                    call_id: id.into(),
+                                    name: id.into(),
+                                    arguments: "{}".into(),
+                                },
+                            },
+                            usage: None,
+                        })
+                    },
+                )));
+            }
+            assert_eq!(n, 1);
+            let [
+                Message::User(a),
+                Message::Assistant(_),
+                Message::Tool(first),
+                Message::Tool(second),
+                Message::User(b),
+            ] = r.messages.as_slice()
+            else {
+                panic!("incorrect pairing order")
+            };
+            assert_eq!(
+                a.images,
+                vec![format!("data:image/jpeg;base64,{}", expected[0])]
+            );
+            assert_eq!(first.call_id.as_deref(), Some("refresh"));
+            assert_eq!(second.call_id.as_deref(), Some("other"));
+            assert_eq!(
+                b.images,
+                vec![format!("data:image/jpeg;base64,{}", expected[1])]
+            );
+            Box::pin(futures::stream::iter([Ok(StreamChunk::text("完成"))]))
+        }
+    }
+    #[tokio::test]
+    async fn fresh_approved_tool_result_pairs_before_materialization() {
+        let mut images = fixtures();
+        let b = images.pop().unwrap();
+        let grant = Grant::default();
+        let mut task = SceneTask::approved(
+            "refresh",
+            "A",
+            images,
+            Arc::new(Fresh(AtomicUsize::new(0))),
+            grant.clone(),
+            Instant::now(),
+        )
+        .unwrap();
+        task.request(vec![]).await.unwrap();
+        assert_eq!(
+            task.result_approved("wrong", "captured", "B", vec![b.clone()], Grant::default()),
+            Err(Failure::Pending)
+        );
+        assert_eq!(
+            task.result_approved(
+                "refresh",
+                "captured",
+                "B",
+                vec!["bad".into()],
+                Grant::default()
+            ),
+            Err(Failure::NeedsScene)
+        );
+        assert_eq!(task.refs.len(), 1);
+        task.result_approved("refresh", "captured", "B", vec![b], Grant::default())
+            .unwrap();
+        assert_eq!(task.request(vec![]).await.unwrap_err(), Failure::Pending);
+        task.result("other", "ok").unwrap();
+        assert_eq!(task.request(vec![]).await.unwrap().text(), "完成");
+        let history = serde_json::to_string(&task.session.derive_messages()).unwrap();
+        assert!(!history.contains("data:image") && !history.contains("/9j/"));
     }
     struct TextOnly;
     impl LlmAdapter for TextOnly {
